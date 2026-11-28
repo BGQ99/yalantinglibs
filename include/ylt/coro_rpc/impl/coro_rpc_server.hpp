@@ -613,16 +613,43 @@ class coro_rpc_server_base {
       }
       coro_io::socket_wrapper_t& wrapper = result.value();
 
+      // A peer may close immediately after accept(). Use the non-throwing
+      // endpoint overloads so a stale accepted socket cannot escape this
+      // loop and terminate the whole RPC server.
+      auto& tcp_socket = wrapper.socket();
+      if (!tcp_socket) {
+        ELOG_WARN << "accepted connection has no TCP socket, dropping it";
+        wrapper.close();
+        continue;
+      }
+
+      asio::error_code remote_endpoint_ec;
+      const auto remote_endpoint =
+          tcp_socket->remote_endpoint(remote_endpoint_ec);
+      if (remote_endpoint_ec) {
+        ELOG_WARN << "failed to get remote endpoint for accepted connection: "
+                  << remote_endpoint_ec.message() << ", dropping connection";
+        wrapper.close();
+        continue;
+      }
+
+      asio::error_code local_endpoint_ec;
+      const auto local_endpoint =
+          tcp_socket->local_endpoint(local_endpoint_ec);
+      if (local_endpoint_ec) {
+        ELOG_WARN << "failed to get local endpoint for accepted connection: "
+                  << local_endpoint_ec.message() << ", dropping connection";
+        wrapper.close();
+        continue;
+      }
+
       // Client filter check
       if (client_filter_) {
-        asio::ip::tcp::endpoint remote_endpoint = {
-            wrapper.remote_endpoint().address,
-            (uint16_t)wrapper.remote_endpoint().port};
-
         if (!client_filter_(remote_endpoint)) {
           ELOG_WARN << "Connection from "
                     << remote_endpoint.address().to_string()
                     << " rejected by client filter";
+          wrapper.close();
           continue;
         }
         ELOG_INFO << "Connection from " << remote_endpoint.address().to_string()
@@ -638,17 +665,19 @@ class coro_rpc_server_base {
 
       uint64_t conn_id = get_global_conn_id();
       ELOG_INFO << "new client conn_id " << conn_id << " coming, peer addr["
-                << wrapper.remote_endpoint() << "], local addr["
-                << wrapper.local_endpoint() << "]";
+                << remote_endpoint.address().to_string() << ":"
+                << remote_endpoint.port() << "], local addr["
+                << local_endpoint.address().to_string() << ":"
+                << local_endpoint.port() << "]";
 
-      if (auto& socket = wrapper.socket(); socket) {
+      if (tcp_socket) {
         if (is_enable_tcp_no_delay_) {
           std::error_code error;
-          socket->set_option(asio::ip::tcp::no_delay(true), error);
+          tcp_socket->set_option(asio::ip::tcp::no_delay(true), error);
         }
 #ifdef YLT_ENABLE_SSL
         if (use_ssl_) {
-          wrapper = coro_io::socket_wrapper_t{std::move(*socket),
+          wrapper = coro_io::socket_wrapper_t{std::move(*tcp_socket),
                                               wrapper.get_executor(), context_};
         }
 #endif
