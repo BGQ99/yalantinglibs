@@ -348,6 +348,7 @@ struct urma_socket_shared_state_t
     jfr_cfg.trans_mode = URMA_TM_RM;
     jfr_cfg.max_sge = 1;
     jfr_cfg.min_rnr_timer = URMA_TYPICAL_MIN_RNR_TIMER;
+    jfr_cfg.token_value.token = kUrmaTokenValue;
     jfr_cfg.jfc = jfc();
     errno = 0;
     jfr_.reset(urma_create_jfr(device_->context(), &jfr_cfg));
@@ -1899,6 +1900,7 @@ class urma_socket_t {
     // the remote EID, causing the first SEND to be immediately rejected
     // by hardware with URMA_CR_RNR_RETRY_CNT_EXC_ERR (status=10).
     urma_token_t seg_token{};
+    seg_token.token = kUrmaTokenValue;
     urma_import_seg_flag_t seg_flag{};
     seg_flag.bs.cacheable = URMA_NON_CACHEABLE;
     seg_flag.bs.access =
@@ -1933,6 +1935,7 @@ class urma_socket_t {
     }
 
     urma_token_t token{};
+    token.token = kUrmaTokenValue;
     errno = 0;
     state_->remote_jetty_.reset(
         urma_import_jetty(state_->device_->context(), &remote, &token));
