@@ -43,6 +43,9 @@
 
 namespace coro_io {
 
+// Shared with Mooncake TE so URMA registration/import use the same value.
+inline constexpr uint32_t kUrmaTokenValue = 0xACFE;
+
 struct urma_buffer_t {
   void* addr = nullptr;
   size_t length = 0;
@@ -166,7 +169,7 @@ inline bool urma_buffer_pool_t::init_buffers() {
   seg_cfg.va = reinterpret_cast<uint64_t>(base_addr_);
   seg_cfg.len = allocation_size_;
   seg_cfg.token_id = nullptr;
-  seg_cfg.token_value = {};
+  seg_cfg.token_value.token = kUrmaTokenValue;
   seg_cfg.flag = flag;
   seg_cfg.user_ctx = reinterpret_cast<uint64_t>(base_addr_);
   seg_cfg.iova = 0;
