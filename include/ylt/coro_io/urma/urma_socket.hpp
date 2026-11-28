@@ -1910,10 +1910,21 @@ class urma_socket_t {
     peer_seg.ubva.va = peer.seg_va;
     peer_seg.len = peer.seg_len;
     peer_seg.token_id = peer.seg_token_id;
-    state_->remote_seg_.reset(urma_import_seg(
-        state_->device_->context(), &peer_seg, &seg_token, 0, seg_flag));
+    errno = 0;
+    auto* imported_seg = urma_import_seg(
+        state_->device_->context(), &peer_seg, &seg_token, 0, seg_flag);
+    const int import_seg_errno = errno;
+
+    state_->remote_seg_.reset(imported_seg);
     if (!state_->remote_seg_) {
-      ELOG_WARN << "urma_import_seg failed: errno=" << errno
+      ELOG_WARN << "urma_import_seg failed: errno=" << import_seg_errno
+                << ", error="
+                << (import_seg_errno != 0 ? std::strerror(import_seg_errno)
+                                          : "errno not set")
+                << ", peer_eid=" << eid_to_address(peer.eid).to_string()
+                << ", seg_va=0x" << std::hex << peer.seg_va << std::dec
+                << ", seg_len=" << peer.seg_len
+                << ", token_id=" << peer.seg_token_id
                 << ", continuing with urma_import_jetty";
     }
     else {
