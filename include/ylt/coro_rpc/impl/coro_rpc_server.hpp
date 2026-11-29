@@ -31,6 +31,7 @@
 #include <system_error>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 #include <ylt/easylog.hpp>
@@ -760,12 +761,30 @@ class coro_rpc_server_base {
   async_simple::coro::Lazy<void> start_one(
       std::shared_ptr<coro_connection> conn) noexcept {
     [[maybe_unused]] bool init_failed = false;
+    using rpc_protocol = typename server_config::rpc_protocol;
+#ifdef YLT_ENABLE_URMA
+    constexpr auto urma_magic = coro_io::urma_socket_t::urma_md5_first_header;
+    constexpr auto legacy_urma_magic =
+        coro_io::urma_socket_t::legacy_urma_md5_first_header;
+    if constexpr (requires {
+                    std::integral_constant<
+                        char, static_cast<char>(rpc_protocol::magic_number)>{};
+                  }) {
+      constexpr auto rpc_magic = static_cast<char>(rpc_protocol::magic_number);
+      static_assert(urma_magic != rpc_magic && legacy_urma_magic != rpc_magic,
+                    "URMA and RPC dispatch bytes must differ");
+    }
+#ifdef YLT_ENABLE_IBV
+    constexpr auto ibv_magic = coro_io::ib_socket_t::ib_md5_first_header;
+    static_assert(urma_magic != ibv_magic && legacy_urma_magic != ibv_magic,
+                  "URMA and IBV dispatch bytes must differ");
+#endif
+#endif
 
     ELOG_TRACE << "start handshake for conn:" << conn->get_connection_id()
                << ",local endpoint:" << conn->get_local_endpoint()
                << ",remote endpoint:" << conn->get_remote_endpoint();
-    auto result =
-        co_await conn->handshake<typename server_config::rpc_protocol>();
+    auto result = co_await conn->handshake<rpc_protocol>();
     if (result.ec.value() &&
         result.ec.value() != (int)std::errc::protocol_error) {
       ELOG_WARN << "connection error:" << result.ec.message();
@@ -788,16 +807,24 @@ class coro_rpc_server_base {
         }
 #endif
 #ifdef YLT_ENABLE_URMA
-        if (urma_config_.has_value() && result.magic_number.size() == 1 &&
-            result.magic_number[0] ==
-                coro_io::urma_socket_t::urma_md5_first_header) {
-          ELOG_TRACE << "protocol is urma, try to update";
-          auto result = co_await update_to_urma(conn.get());
-          if (!result) {
-            ELOG_WARN << "urma init failed";
+        if (result.magic_number.size() == 1) {
+          const auto magic = result.magic_number.front();
+          if (magic == legacy_urma_magic) {
+            ELOG_WARN << "Rejected legacy URMA handshake for conn:"
+                      << conn->get_connection_id();
             co_return;
           }
-          break;
+          if (magic == urma_magic) {
+            if (!urma_config_.has_value())
+              co_return;
+            ELOG_TRACE << "protocol is urma, try to update";
+            auto init_ok = co_await update_to_urma(conn.get());
+            if (!init_ok) {
+              ELOG_WARN << "urma init failed";
+              co_return;
+            }
+            break;
+          }
         }
 #endif
         if (connection_transfer_) {
@@ -809,8 +836,7 @@ class coro_rpc_server_base {
         co_return;
       } while (false);
     }
-    co_await conn->template start<typename server_config::rpc_protocol>(
-        router_, result.magic_number);
+    co_await conn->template start<rpc_protocol>(router_, result.magic_number);
   }
 
   typename server_config::executor_pool_t pool_;

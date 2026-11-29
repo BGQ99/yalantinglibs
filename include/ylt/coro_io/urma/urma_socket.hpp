@@ -28,14 +28,19 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #include "asio/dispatch.hpp"
 #include "asio/ip/address.hpp"
@@ -137,6 +142,8 @@ struct urma_deleter {
       urma_unimport_seg(value);
   }
 };
+
+using urma_seg_ctx_ptr = std::unique_ptr<urma_seg_t, decltype(&std::free)>;
 
 struct urma_socket_shared_state_t
     : std::enable_shared_from_this<urma_socket_shared_state_t>,
@@ -1362,6 +1369,7 @@ struct urma_socket_shared_state_t
     if (event_fd_)
       event_fd_->release();
     remote_seg_.reset();
+    remote_seg_ctx_.reset();
     remote_jetty_.reset();
     ack_pending_jfc_events();  // urma_delete_jfc waits for unacked events
     unsubscribe_async_event(jfc_.get());
@@ -1410,6 +1418,8 @@ struct urma_socket_shared_state_t
   std::unique_ptr<urma_jfce_t, urma_deleter> jfce_;
   std::unique_ptr<asio::posix::stream_descriptor> event_fd_;
   std::unique_ptr<urma_target_jetty_t, urma_deleter> remote_jetty_;
+  // Keep the import input alive until remote_seg_ has been unimported.
+  urma_seg_ctx_ptr remote_seg_ctx_{nullptr, &std::free};
   std::unique_ptr<urma_target_seg_t, urma_deleter> remote_seg_;
   std::size_t recv_buffer_cnt_;
   circle_buffer<urma_buffer_t> recv_queue_;
@@ -1449,6 +1459,22 @@ struct urma_socket_shared_state_t
 }  // namespace detail
 
 class urma_socket_t {
+  // The RPC server uses this layout only to identify legacy connections.
+  struct legacy_urma_socket_info {
+    uint8_t eid[16];
+    uint32_t uasid;
+    uint32_t jetty_id;
+    uint32_t buffer_size;
+    uint16_t recv_buffer_cnt;
+    uint8_t tp_type;
+    uint8_t seg_eid[16];
+    uint32_t seg_uasid;
+    uint64_t seg_va;
+    uint64_t seg_len;
+    uint32_t seg_token_id;
+    constexpr static auto struct_pack_config = struct_pack::DISABLE_TYPE_INFO;
+  };
+
  public:
   struct config_t {
     uint32_t cq_size = 128;
@@ -1530,13 +1556,7 @@ class urma_socket_t {
     uint32_t buffer_size;
     uint16_t recv_buffer_cnt;
     uint8_t tp_type;
-    // Flattened from urma_seg_t which contains unions/bitfields not
-    // trivially serializable by struct_pack.
-    uint8_t seg_eid[16];
-    uint32_t seg_uasid;
-    uint64_t seg_va;
-    uint64_t seg_len;
-    uint32_t seg_token_id;
+    uint32_t seg_ctx_size;
     constexpr static auto struct_pack_config = struct_pack::DISABLE_TYPE_INFO;
   };
 
@@ -1622,32 +1642,21 @@ class urma_socket_t {
   async_simple::coro::Lazy<std::error_code> accept(
       std::string_view magic = "") noexcept {
     urma_socket_info peer_info{};
-    constexpr auto size = struct_pack::get_needed_size(peer_info);
-    if (magic.size() >= size.size())
-      co_return std::make_error_code(std::errc::protocol_error);
-    std::array<char, size.size()> bytes{};
-    std::memcpy(bytes.data(), magic.data(), magic.size());
-    auto [ec, ignored] = co_await coro_io::async_read(
-        state_->socket_,
-        asio::buffer(bytes.data() + magic.size(), bytes.size() - magic.size()));
+    std::vector<uint8_t> seg_ctx;
+    auto ec = co_await read_handshake(peer_info, seg_ctx, magic);
     if (ec)
       co_return ec;
-    if (struct_pack::deserialize_to(peer_info, std::span{bytes}))
-      co_return std::make_error_code(std::errc::protocol_error);
 
-    ec = import_peer(peer_info);
+    ec = import_peer(peer_info, seg_ctx);
     if (ec)
       co_return ec;
     ec = state_->fill_recv_queue();
     if (ec)
       co_return ec;
 
-    auto local_info = make_local_info();
-    struct_pack::serialize_to(bytes.data(), size, local_info);
-    auto [write_ec, ignored_write] =
-        co_await coro_io::async_write(state_->socket_, asio::buffer(bytes));
-    if (write_ec)
-      co_return write_ec;
+    ec = co_await write_handshake();
+    if (ec)
+      co_return ec;
     record_handshake_endpoints();
     finish_handshake_socket();
     state_->start_completion_watch();
@@ -1772,9 +1781,23 @@ class urma_socket_t {
 
   constexpr static uint32_t urma_md5_header =
       struct_pack::get_type_code<urma_socket_info>();
-  constexpr static char urma_md5_first_header = urma_md5_header % 256;
+  constexpr static char urma_md5_first_header =
+      static_cast<char>(urma_md5_header & 0xff);
+  constexpr static char legacy_urma_md5_first_header = static_cast<char>(
+      struct_pack::get_type_code<legacy_urma_socket_info>() & 0xff);
+  static_assert(urma_md5_first_header != legacy_urma_md5_first_header,
+                "URMA Context handshake must use a distinct dispatch byte");
 
  private:
+  // Wire format: dispatch byte, version, fixed struct_pack header, raw Context.
+  constexpr static char kUrmaHandshakeVersion = 2;
+  constexpr static std::array<char, 2> kUrmaHandshakePrefix{
+      urma_md5_first_header, kUrmaHandshakeVersion};
+  constexpr static auto kUrmaSocketInfoSize =
+      struct_pack::get_needed_size(urma_socket_info{});
+  constexpr static auto kUrmaHandshakeHeaderSize =
+      kUrmaHandshakePrefix.size() + kUrmaSocketInfoSize.size();
+
   void init(config_t config) {
     ELOG_INFO << "URMA socket init requested: device=" << config.device_name
               << ", eid_index=" << config.eid_index
@@ -1866,16 +1889,76 @@ class urma_socket_t {
     info.buffer_size = buffer_pool()->buffer_size();
     info.recv_buffer_cnt = conf_.recv_buffer_cnt;
     info.tp_type = static_cast<uint8_t>(conf_.tp_type);
-    auto pool_seg = buffer_pool()->seg();
-    std::memcpy(info.seg_eid, pool_seg.ubva.eid.raw, sizeof(info.seg_eid));
-    info.seg_uasid = pool_seg.ubva.uasid;
-    info.seg_va = pool_seg.ubva.va;
-    info.seg_len = pool_seg.len;
-    info.seg_token_id = pool_seg.token_id;
     return info;
   }
 
-  std::error_code import_peer(const urma_socket_info& peer) {
+  async_simple::coro::Lazy<std::error_code> write_handshake() {
+    std::vector<uint8_t> seg_ctx;
+    if (!buffer_pool()->export_seg_ctx(seg_ctx))
+      co_return std::make_error_code(std::errc::io_error);
+    auto info = make_local_info();
+    info.seg_ctx_size = static_cast<uint32_t>(seg_ctx.size());
+
+    std::array<char, kUrmaHandshakeHeaderSize> bytes{};
+    std::copy(kUrmaHandshakePrefix.begin(), kUrmaHandshakePrefix.end(),
+              bytes.begin());
+    struct_pack::serialize_to(bytes.data() + kUrmaHandshakePrefix.size(),
+                              kUrmaSocketInfoSize, info);
+    const std::array<asio::const_buffer, 2> buffers{
+        asio::buffer(bytes), asio::buffer(seg_ctx)};
+    auto [ec, ignored] = co_await coro_io::async_write(state_->socket_, buffers);
+    co_return ec;
+  }
+
+  async_simple::coro::Lazy<std::error_code> read_handshake(
+      urma_socket_info& peer, std::vector<uint8_t>& seg_ctx,
+      std::string_view magic = {}) {
+    std::array<char, kUrmaHandshakeHeaderSize> bytes{};
+    if (magic.size() >= bytes.size() ||
+        (!magic.empty() && magic.front() != urma_md5_first_header))
+      co_return std::make_error_code(std::errc::protocol_error);
+    if (!magic.empty())
+      std::memcpy(bytes.data(), magic.data(), magic.size());
+    auto bytes_read = magic.size();
+    if (bytes_read < kUrmaHandshakePrefix.size()) {
+      auto [prefix_ec, ignored_prefix] = co_await coro_io::async_read(
+          state_->socket_, asio::buffer(bytes.data() + bytes_read,
+                                        kUrmaHandshakePrefix.size() - bytes_read));
+      if (prefix_ec)
+        co_return prefix_ec;
+      bytes_read = kUrmaHandshakePrefix.size();
+    }
+    if (!std::equal(kUrmaHandshakePrefix.begin(), kUrmaHandshakePrefix.end(),
+                    bytes.begin())) {
+      ELOG_WARN << "Invalid URMA handshake magic or protocol version";
+      co_return std::make_error_code(std::errc::protocol_error);
+    }
+    auto [header_ec, ignored_header] = co_await coro_io::async_read(
+        state_->socket_,
+        asio::buffer(bytes.data() + bytes_read, bytes.size() - bytes_read));
+    if (header_ec)
+      co_return header_ec;
+    const auto header = std::span{bytes}.subspan(kUrmaHandshakePrefix.size());
+    if (struct_pack::deserialize_to(peer, header))
+      co_return std::make_error_code(std::errc::protocol_error);
+    if (peer.seg_ctx_size < sizeof(urma_seg_t) ||
+        peer.seg_ctx_size > detail::kMaxUrmaSegCtxSize) {
+      ELOG_WARN << "Invalid URMA Segment Context size: " << peer.seg_ctx_size
+                << ", peer_eid=" << eid_to_address(peer.eid).to_string();
+      co_return std::make_error_code(std::errc::protocol_error);
+    }
+    try {
+      seg_ctx.resize(peer.seg_ctx_size);
+    } catch (const std::bad_alloc&) {
+      co_return std::make_error_code(std::errc::not_enough_memory);
+    }
+    auto [payload_ec, ignored_payload] =
+        co_await coro_io::async_read(state_->socket_, asio::buffer(seg_ctx));
+    co_return payload_ec;
+  }
+
+  std::error_code import_peer(const urma_socket_info& peer,
+                              const std::vector<uint8_t>& seg_ctx) {
     // The handshake may resume after close(), when the local jetty is already
     // draining or deleted (the bonding import below needs it).
     if (state_->has_close_ || !state_->jetty_)
@@ -1906,32 +1989,41 @@ class urma_socket_t {
     seg_flag.bs.access =
         URMA_ACCESS_READ | URMA_ACCESS_WRITE | URMA_ACCESS_ATOMIC;
     seg_flag.bs.mapping = URMA_SEG_NOMAP;
-    urma_seg_t peer_seg{};
-    std::memcpy(peer_seg.ubva.eid.raw, peer.seg_eid, sizeof(peer.seg_eid));
-    peer_seg.ubva.uasid = peer.seg_uasid;
-    peer_seg.ubva.va = peer.seg_va;
-    peer_seg.len = peer.seg_len;
-    peer_seg.token_id = peer.seg_token_id;
+    static_assert(alignof(urma_seg_t) <= alignof(std::max_align_t));
+    detail::urma_seg_ctx_ptr context(
+        static_cast<urma_seg_t*>(std::malloc(seg_ctx.size())), &std::free);
+    if (!context) {
+      ELOG_ERROR << "Cannot allocate URMA Segment Context: size="
+                 << seg_ctx.size()
+                 << ", peer_eid=" << eid_to_address(peer.eid).to_string();
+      return std::make_error_code(std::errc::not_enough_memory);
+    }
+    // The SDK owns the format of the provider-specific Context bytes.
+    std::memcpy(context.get(), seg_ctx.data(), seg_ctx.size());
     errno = 0;
     auto* imported_seg = urma_import_seg(
-        state_->device_->context(), &peer_seg, &seg_token, 0, seg_flag);
+        state_->device_->context(), context.get(), &seg_token, 0, seg_flag);
     const int import_seg_errno = errno;
 
-    state_->remote_seg_.reset(imported_seg);
-    if (!state_->remote_seg_) {
+    if (!imported_seg) {
+      context.reset();
+      state_->remote_seg_.reset();
+      state_->remote_seg_ctx_.reset();
       ELOG_WARN << "urma_import_seg failed: errno=" << import_seg_errno
                 << ", error="
                 << (import_seg_errno != 0 ? std::strerror(import_seg_errno)
                                           : "errno not set")
                 << ", peer_eid=" << eid_to_address(peer.eid).to_string()
-                << ", seg_va=0x" << std::hex << peer.seg_va << std::dec
-                << ", seg_len=" << peer.seg_len
-                << ", token_id=" << peer.seg_token_id
+                << ", context_size=" << seg_ctx.size()
                 << ", continuing with urma_import_jetty";
     }
     else {
+      // Unimport any previous segment before replacing its Context.
+      state_->remote_seg_.reset(imported_seg);
+      state_->remote_seg_ctx_ = std::move(context);
       ELOG_INFO << "urma_import_seg succeeded for peer EID="
-                << eid_to_address(peer.eid).to_string();
+                << eid_to_address(peer.eid).to_string()
+                << ", context_size=" << seg_ctx.size();
     }
 
     urma_token_t token{};
@@ -1990,22 +2082,15 @@ class urma_socket_t {
     auto ec = state_->fill_recv_queue();
     if (ec)
       co_return ec;
-    auto local_info = make_local_info();
-    constexpr auto size = struct_pack::get_needed_size(local_info);
-    std::array<char, size.size()> bytes{};
-    struct_pack::serialize_to(bytes.data(), size, local_info);
-    auto [write_ec, ignored_write] =
-        co_await coro_io::async_write(state_->socket_, asio::buffer(bytes));
-    if (write_ec)
-      co_return write_ec;
-    auto [read_ec, ignored_read] =
-        co_await coro_io::async_read(state_->socket_, asio::buffer(bytes));
-    if (read_ec)
-      co_return read_ec;
+    ec = co_await write_handshake();
+    if (ec)
+      co_return ec;
     urma_socket_info peer{};
-    if (struct_pack::deserialize_to(peer, std::span{bytes}))
-      co_return std::make_error_code(std::errc::protocol_error);
-    ec = import_peer(peer);
+    std::vector<uint8_t> seg_ctx;
+    ec = co_await read_handshake(peer, seg_ctx);
+    if (ec)
+      co_return ec;
+    ec = import_peer(peer, seg_ctx);
     if (ec)
       co_return ec;
     record_handshake_endpoints();

@@ -30,6 +30,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <queue>
 #include <system_error>
 #include <thread>
@@ -38,6 +39,7 @@
 #include "ylt/easylog.hpp"
 
 #ifdef YLT_ENABLE_URMA
+#include <arpa/inet.h>
 #include <urma_api.h>
 #endif
 
@@ -45,6 +47,13 @@ namespace coro_io {
 
 // Shared with Mooncake TE so URMA registration/import use the same value.
 inline constexpr uint32_t kUrmaTokenValue = 0xACFE;
+
+#ifdef YLT_ENABLE_URMA
+namespace detail {
+// YLT handshake limit for the full Context, including provider extensions.
+inline constexpr uint32_t kMaxUrmaSegCtxSize = 64 * 1024;
+}  // namespace detail
+#endif
 
 struct urma_buffer_t {
   void* addr = nullptr;
@@ -77,6 +86,7 @@ class urma_buffer_pool_t {
     return seg_ ? reinterpret_cast<urma_target_seg_t*>(seg_)->seg
                 : urma_seg_t{};
   }
+  bool export_seg_ctx(std::vector<uint8_t>& out) const;
 #endif
   size_t outstanding_buffer_count() const {
     return outstanding_buffers_.load(std::memory_order_relaxed);
@@ -120,6 +130,49 @@ class urma_buffer_pool_t {
 };
 
 // ============= Implementation (inline in header) =============
+
+#ifdef YLT_ENABLE_URMA
+inline bool urma_buffer_pool_t::export_seg_ctx(std::vector<uint8_t>& out) const {
+  out.clear();
+  auto* target_seg = static_cast<urma_target_seg_t*>(seg_);
+  if (!target_seg) {
+    ELOG_ERROR << "Cannot export URMA Segment Context without a registered pool";
+    return false;
+  }
+
+  urma_seg_t* raw_ctx = nullptr;
+  uint32_t ctx_size = 0;
+  const auto status = urma_get_seg_ctx(target_seg, &raw_ctx, &ctx_size);
+  std::unique_ptr<urma_seg_t, decltype(&urma_put_seg_ctx)> ctx(
+      raw_ctx, &urma_put_seg_ctx);
+
+  const auto& ubva = target_seg->seg.ubva;
+  char eid[INET6_ADDRSTRLEN]{};
+  const char* eid_text = ::inet_ntop(AF_INET6, ubva.eid.raw, eid, sizeof(eid));
+  if (status != URMA_SUCCESS || !ctx || ctx_size < sizeof(urma_seg_t) ||
+      ctx_size > detail::kMaxUrmaSegCtxSize) {
+    ELOG_ERROR << "urma_get_seg_ctx failed or returned an invalid Context"
+               << ", status=" << status << ", context_size=" << ctx_size
+               << ", has_context=" << static_cast<bool>(ctx) << ", va=0x"
+               << std::hex << ubva.va << std::dec
+               << ", eid=" << (eid_text ? eid_text : "unknown");
+    return false;
+  }
+
+  ELOG_INFO << "urma_get_seg_ctx succeeded: context_size=" << ctx_size
+            << ", va=0x" << std::hex << ubva.va << std::dec
+            << ", eid=" << (eid_text ? eid_text : "unknown");
+  try {
+    out.resize(ctx_size);
+  } catch (const std::bad_alloc&) {
+    ELOG_ERROR << "Cannot allocate URMA Segment Context export buffer: size="
+               << ctx_size;
+    return false;
+  }
+  std::memcpy(out.data(), ctx.get(), ctx_size);
+  return true;
+}
+#endif
 
 inline urma_buffer_pool_t::urma_buffer_pool_t(void* ctx, size_t buffer_size,
                                               size_t buffer_count)
