@@ -274,31 +274,53 @@ class urma_jfc_group : public std::enable_shared_from_this<urma_jfc_group> {
     cfg.depth = cq_size;
     // The event channel is only needed to sleep while idle.
     cfg.jfce = idle_wait_.count() > 0 ? create_jfce(context) : nullptr;
+    ELOG_DEBUG << "[URMA_BONDING] stage=create_shared_jfc api=urma_create_jfc begin"
+               << ", depth=" << cfg.depth << ", jfce_bound=" << (cfg.jfce != nullptr);
     errno = 0;
-    jfc_.reset(urma_create_jfc(context, &cfg));
+    auto* created_jfc = urma_create_jfc(context, &cfg);
+    const int jfc_errno = errno;
+    jfc_.reset(created_jfc);
     if (!jfc_) {
-      ELOG_WARN << "URMA shared JFC creation failed: depth=" << cfg.depth
-                << ", errno=" << errno << "; falling back to per-socket JFC";
+      ELOG_WARN << "[URMA_BONDING] stage=create_shared_jfc api=urma_create_jfc"
+                << " result=null, depth=" << cfg.depth << ", errno=" << jfc_errno
+                << " (" << (jfc_errno != 0
+                               ? std::error_code(jfc_errno, std::generic_category()).message()
+                               : "errno not set")
+                << "), falling back to per-socket JFC";
       return false;
     }
     cq_size_ = cq_size;
     registry_.set_max_wr(cq_size);
     if (jfce_)
       setup_idle_wait();
-    ELOG_INFO << "URMA shared JFC created: depth=" << cq_size
-              << ", io_rate=" << io_rate_
+    ELOG_INFO << "[URMA_BONDING] stage=create_shared_jfc api=urma_create_jfc"
+              << " succeeded, jfc_id=" << jfc_->jfc_id.id << ", depth=" << cq_size
+              << ", errno=" << jfc_errno << ", io_rate=" << io_rate_
               << ", idle_wait_us=" << (event_fd_ ? idle_wait_.count() : 0);
     return true;
   }
 
   // Returns the jfce to bind the JFC to, or null (always spin) on failure.
   urma_jfce_t* create_jfce(urma_context_t* context) {
+    ELOG_DEBUG << "[URMA_BONDING] stage=create_shared_jfce api=urma_create_jfce begin"
+               << ", idle_wait_us=" << idle_wait_.count();
     errno = 0;
-    jfce_.reset(urma_create_jfce(context));
+    auto* created_jfce = urma_create_jfce(context);
+    const int jfce_errno = errno;
+    jfce_.reset(created_jfce);
     if (!jfce_ || jfce_->fd < 0) {
-      ELOG_WARN << "URMA shared JFC: urma_create_jfce failed: errno=" << errno
-                << "; the poll loop always spins";
+      ELOG_WARN << "[URMA_BONDING] stage=create_shared_jfce api=urma_create_jfce"
+                << " failed, has_jfce=" << static_cast<bool>(jfce_)
+                << ", fd=" << (jfce_ ? jfce_->fd : -1) << ", errno=" << jfce_errno
+                << " (" << (jfce_errno != 0
+                               ? std::error_code(jfce_errno, std::generic_category()).message()
+                               : "errno not set")
+                << "), the poll loop always spins";
       jfce_.reset();
+    }
+    else {
+      ELOG_INFO << "[URMA_BONDING] stage=create_shared_jfce api=urma_create_jfce"
+                << " succeeded, fd=" << jfce_->fd << ", errno=" << jfce_errno;
     }
     return jfce_.get();
   }
@@ -326,10 +348,22 @@ class urma_jfc_group : public std::enable_shared_from_this<urma_jfc_group> {
     urma_jfc_attr_t attr{};
     attr.mask = JFC_MODERATE_COUNT;
     attr.moderate_count = 1;
-    if (urma_modify_jfc(jfc_.get(), &attr) != URMA_SUCCESS) {
-      ELOG_WARN << "URMA shared JFC: urma_modify_jfc(moderate_count=1) failed: "
-                   "errno="
-                << errno << "; the first completion after idle may be late";
+    ELOG_DEBUG << "[URMA_BONDING] stage=shared_jfc_moderation api=urma_modify_jfc begin"
+               << ", jfc_id=" << jfc_->jfc_id.id << ", moderate_count=1";
+    errno = 0;
+    const auto status = urma_modify_jfc(jfc_.get(), &attr);
+    const int modify_errno = errno;
+    if (status != URMA_SUCCESS) {
+      ELOG_WARN << "[URMA_BONDING] stage=shared_jfc_moderation api=urma_modify_jfc"
+                << " failed, status=" << status << ", errno=" << modify_errno
+                << " (" << (modify_errno != 0
+                               ? std::error_code(modify_errno, std::generic_category()).message()
+                               : "errno not set")
+                << "), the first completion after idle may be late";
+    }
+    else {
+      ELOG_DEBUG << "[URMA_BONDING] stage=shared_jfc_moderation api=urma_modify_jfc"
+                 << " succeeded, status=" << status << ", errno=" << modify_errno;
     }
 #endif
   }

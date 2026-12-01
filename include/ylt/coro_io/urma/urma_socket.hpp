@@ -35,6 +35,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <ostream>
 #include <span>
 #include <string>
 #include <string_view>
@@ -229,10 +230,13 @@ struct urma_socket_shared_state_t
   bool init(std::size_t cq_size, std::size_t send_buffer_cnt, bool event_mode,
             uint8_t jfs_priority, urma_tp_type_t tp_type) {
     const auto& cap = device_->attr().dev_cap;
+    const auto requested_priority = jfs_priority;
     auto priority = get_priority(device_->attr(), jfs_priority, tp_type);
     if (!priority) {
-      ELOG_ERROR << "URMA device has no priority supporting transport type "
-                 << static_cast<unsigned>(tp_type);
+      ELOG_ERROR << "[URMA_BONDING] stage=transport_config no supported priority"
+                 << ", device=" << device_->name()
+                 << ", tp_type=" << static_cast<unsigned>(tp_type)
+                 << ", requested_priority=" << static_cast<unsigned>(requested_priority);
       return false;
     }
     if (*priority != jfs_priority) {
@@ -242,7 +246,7 @@ struct urma_socket_shared_state_t
                 << static_cast<unsigned>(*priority);
       jfs_priority = *priority;
     }
-    ELOG_INFO << "URMA resource init: device=" << device_->name()
+    ELOG_INFO << "[URMA_BONDING] stage=transport_config device=" << device_->name()
               << ", eid=" << device_->eid_string()
               << ", eid_index=" << device_->eid_index()
               << ", uasid=" << device_->uasid() << ", jfc_depth=" << cq_size
@@ -251,8 +255,12 @@ struct urma_socket_shared_state_t
               << ", max_jfc_depth=" << cap.max_jfc_depth
               << ", max_jfr_depth=" << cap.max_jfr_depth
               << ", max_jfs_depth=" << cap.max_jfs_depth
-              << ", event_mode=" << event_mode
-              << ", jfs_priority=" << static_cast<unsigned>(jfs_priority);
+              << ", event_mode=" << event_mode << ", trans_mode=" << URMA_TM_RM
+              << ", tp_type=" << static_cast<unsigned>(tp_type)
+              << ", ctp_selected=" << (tp_type == URMA_CTP)
+              << ", requested_priority=" << static_cast<unsigned>(requested_priority)
+              << ", jfs_priority=" << static_cast<unsigned>(jfs_priority)
+              << ", priority_tp_mask=" << cap.priority_info[jfs_priority].tp_type.value;
 
     // Shared JFC: one completion queue per io_context, poll mode only. The
     // event-driven path keeps its per-socket jfce, so sharing is disabled
@@ -308,22 +316,30 @@ struct urma_socket_shared_state_t
                      "socket's io_rate rounds="
                   << io_rate_ << " is ignored";
       }
-      ELOG_INFO << "URMA using shared JFC: sid=" << group_sid_.load()
+      ELOG_INFO << "[URMA_BONDING] stage=attach_shared_jfc sid=" << group_sid_.load()
+                << ", jfc_id=" << jfc()->jfc_id.id
                 << ", jfc_depth=" << group_->cq_size()
                 << ", sockets=" << group_->socket_count();
     }
     else {
       // Create JFCE first so it can be bound to the JFC at creation time.
       if (event_mode) {
+        ELOG_DEBUG << "[URMA_BONDING] stage=create_jfce api=urma_create_jfce begin"
+                   << ", device=" << device_->name();
         errno = 0;
-        jfce_.reset(urma_create_jfce(device_->context()));
+        auto* created_jfce = urma_create_jfce(device_->context());
+        const int jfce_errno = errno;
+        jfce_.reset(created_jfce);
         if (!jfce_) {
-          ELOG_WARN << "urma_create_jfce failed: errno=" << errno
-                    << ", event_mode disabled, fall back to busy polling";
+          ELOG_WARN << "[URMA_BONDING] stage=create_jfce api=urma_create_jfce"
+                    << " result=null, errno=" << jfce_errno << " ("
+                    << urma_errno_text(jfce_errno)
+                    << "), event_mode disabled, fall back to busy polling";
           event_mode_enabled_ = false;
         }
         else {
-          ELOG_INFO << "urma_create_jfce succeeded: fd=" << jfce_->fd;
+          ELOG_INFO << "[URMA_BONDING] stage=create_jfce api=urma_create_jfce"
+                    << " succeeded, fd=" << jfce_->fd << ", errno=" << jfce_errno;
           event_mode_enabled_ = true;
         }
       }
@@ -335,19 +351,25 @@ struct urma_socket_shared_state_t
       jfc_cfg.depth = static_cast<uint32_t>(cq_size);
       if (event_mode_enabled_)
         jfc_cfg.jfce = jfce_.get();
+      ELOG_DEBUG << "[URMA_BONDING] stage=create_jfc api=urma_create_jfc begin"
+                 << ", depth=" << jfc_cfg.depth
+                 << ", jfce_bound=" << (jfc_cfg.jfce != nullptr);
       errno = 0;
-      jfc_.reset(urma_create_jfc(device_->context(), &jfc_cfg));
+      auto* created_jfc = urma_create_jfc(device_->context(), &jfc_cfg);
+      const int jfc_errno = errno;
+      jfc_.reset(created_jfc);
       if (!jfc_) {
-        set_init_error("urma_create_jfc", errno);
-        ELOG_ERROR << "urma_create_jfc failed: depth=" << jfc_cfg.depth
-                   << ", context=" << device_->context()
-                   << ", errno=" << init_error_.value()
-                   << ", error=" << init_error_.message();
+        set_init_error("urma_create_jfc", jfc_errno);
+        ELOG_ERROR << "[URMA_BONDING] stage=create_jfc api=urma_create_jfc"
+                   << " result=null, depth=" << jfc_cfg.depth
+                   << ", errno=" << jfc_errno << " (" << urma_errno_text(jfc_errno) << ")";
         return false;
       }
-      ELOG_INFO << "urma_create_jfc succeeded: jfc_id=" << jfc_->jfc_id.id
+      ELOG_INFO << "[URMA_BONDING] stage=create_jfc api=urma_create_jfc"
+                << " succeeded, jfc_id=" << jfc_->jfc_id.id
                 << ", depth=" << jfc_cfg.depth
-                << ", jfce=" << (event_mode_enabled_ ? "bound" : "null");
+                << ", jfce_bound=" << (jfc_cfg.jfce != nullptr)
+                << ", errno=" << jfc_errno;
     }
 
     urma_jfr_cfg_t jfr_cfg{};
@@ -357,19 +379,29 @@ struct urma_socket_shared_state_t
     jfr_cfg.min_rnr_timer = URMA_TYPICAL_MIN_RNR_TIMER;
     jfr_cfg.token_value.token = kUrmaTokenValue;
     jfr_cfg.jfc = jfc();
+    ELOG_DEBUG << "[URMA_BONDING] stage=create_jfr api=urma_create_jfr begin"
+               << ", depth=" << jfr_cfg.depth << ", trans_mode=" << jfr_cfg.trans_mode
+               << ", max_sge=" << static_cast<unsigned>(jfr_cfg.max_sge)
+               << ", min_rnr_timer="
+               << static_cast<unsigned>(jfr_cfg.min_rnr_timer)
+               << ", jfc_id=" << jfr_cfg.jfc->jfc_id.id;
     errno = 0;
-    jfr_.reset(urma_create_jfr(device_->context(), &jfr_cfg));
+    auto* created_jfr = urma_create_jfr(device_->context(), &jfr_cfg);
+    const int jfr_errno = errno;
+    jfr_.reset(created_jfr);
     if (!jfr_) {
-      set_init_error("urma_create_jfr", errno);
-      ELOG_ERROR << "urma_create_jfr failed: depth=" << jfr_cfg.depth
+      set_init_error("urma_create_jfr", jfr_errno);
+      ELOG_ERROR << "[URMA_BONDING] stage=create_jfr api=urma_create_jfr"
+                 << " result=null, depth=" << jfr_cfg.depth
                  << ", trans_mode=" << static_cast<int>(jfr_cfg.trans_mode)
                  << ", max_sge=" << static_cast<unsigned>(jfr_cfg.max_sge)
-                 << ", jfc=" << jfr_cfg.jfc << ", errno=" << init_error_.value()
-                 << ", error=" << init_error_.message();
+                 << ", jfc_id=" << jfr_cfg.jfc->jfc_id.id << ", errno=" << jfr_errno
+                 << " (" << urma_errno_text(jfr_errno) << ")";
       return false;
     }
-    ELOG_INFO << "urma_create_jfr succeeded: jfr_id=" << jfr_->jfr_id.id
-              << ", depth=" << jfr_cfg.depth;
+    ELOG_INFO << "[URMA_BONDING] stage=create_jfr api=urma_create_jfr"
+              << " succeeded, jfr_id=" << jfr_->jfr_id.id << ", depth=" << jfr_cfg.depth
+              << ", jfc_id=" << jfr_cfg.jfc->jfc_id.id << ", errno=" << jfr_errno;
 
     urma_jetty_cfg_t jetty_cfg{};
     jetty_cfg.flag.bs.share_jfr = 1;
@@ -382,23 +414,40 @@ struct urma_socket_shared_state_t
     jetty_cfg.jfs_cfg.jfc = jfc();
     jetty_cfg.shared.jfr = jfr_.get();
     jetty_cfg.shared.jfc = jfc();
+    const auto& jfs_cfg = jetty_cfg.jfs_cfg;
+    ELOG_DEBUG << "[URMA_BONDING] stage=create_jetty api=urma_create_jetty begin"
+               << ", jfs_depth=" << jfs_cfg.depth << ", trans_mode=" << jfs_cfg.trans_mode
+               << ", priority=" << static_cast<unsigned>(jfs_cfg.priority)
+               << ", max_sge=" << static_cast<unsigned>(jfs_cfg.max_sge)
+               << ", rnr_retry=" << static_cast<unsigned>(jfs_cfg.rnr_retry)
+               << ", err_timeout=" << static_cast<unsigned>(jfs_cfg.err_timeout)
+               << ", share_jfr=" << jetty_cfg.flag.bs.share_jfr
+               << ", jfr_id=" << jfr_->jfr_id.id
+               << ", send_jfc_id=" << jfs_cfg.jfc->jfc_id.id
+               << ", recv_jfc_id=" << jetty_cfg.shared.jfc->jfc_id.id;
     errno = 0;
-    jetty_.reset(urma_create_jetty(device_->context(), &jetty_cfg));
+    auto* created_jetty = urma_create_jetty(device_->context(), &jetty_cfg);
+    const int jetty_errno = errno;
+    jetty_.reset(created_jetty);
     if (!jetty_) {
-      set_init_error("urma_create_jetty", errno);
-      ELOG_ERROR << "urma_create_jetty failed: jfs_depth="
+      set_init_error("urma_create_jetty", jetty_errno);
+      ELOG_ERROR << "[URMA_BONDING] stage=create_jetty api=urma_create_jetty"
+                 << " result=null, jfs_depth="
                  << jetty_cfg.jfs_cfg.depth << ", trans_mode="
                  << static_cast<int>(jetty_cfg.jfs_cfg.trans_mode)
                  << ", priority="
                  << static_cast<unsigned>(jetty_cfg.jfs_cfg.priority)
-                 << ", shared_jfr=" << jetty_cfg.shared.jfr
-                 << ", jfc=" << jetty_cfg.jfs_cfg.jfc
-                 << ", errno=" << init_error_.value()
-                 << ", error=" << init_error_.message();
+                 << ", share_jfr=" << jetty_cfg.flag.bs.share_jfr
+                 << ", jfr_id=" << jfr_->jfr_id.id
+                 << ", jfc_id=" << jfs_cfg.jfc->jfc_id.id
+                 << ", errno=" << jetty_errno << " (" << urma_errno_text(jetty_errno) << ")";
       return false;
     }
-    ELOG_INFO << "urma_create_jetty succeeded: jetty_id=" << jetty_->jetty_id.id
-              << ", uasid=" << jetty_->jetty_id.uasid;
+    ELOG_INFO << "[URMA_BONDING] stage=create_jetty api=urma_create_jetty"
+              << " succeeded, jetty_id=" << jetty_->jetty_id.id
+              << ", uasid=" << jetty_->jetty_id.uasid << ", jfs_depth=" << jfs_cfg.depth
+              << ", share_jfr=" << jetty_cfg.flag.bs.share_jfr
+              << ", jfr_id=" << jfr_->jfr_id.id << ", errno=" << jetty_errno;
     // Cached: the jetty is deleted as soon as it drains after close(), while
     // the socket object (and its accessors) may live on.
     local_jetty_id_ = jetty_->jetty_id.id;
@@ -910,17 +959,24 @@ struct urma_socket_shared_state_t
       attr.moderate_period =
           static_cast<uint16_t>(std::min(jfc_moderate_period_, 0xFFFF));
     }
+    ELOG_DEBUG << "[URMA_BONDING] stage=jfc_moderation api=urma_modify_jfc begin"
+               << ", jfc_id=" << jfc()->jfc_id.id << ", mask=" << attr.mask
+               << ", moderate_count=" << attr.moderate_count
+               << ", moderate_period_us=" << attr.moderate_period;
     errno = 0;
-    if (urma_modify_jfc(jfc(), &attr) != URMA_SUCCESS) {
-      ELOG_WARN << "urma_modify_jfc failed: errno=" << errno
-                << ", moderate_count=" << jfc_moderate_count_
-                << ", moderate_period_us=" << jfc_moderate_period_
-                << "; keep driver default CQ moderation";
+    const auto status = urma_modify_jfc(jfc(), &attr);
+    const int modify_errno = errno;
+    if (status != URMA_SUCCESS) {
+      ELOG_WARN << "[URMA_BONDING] stage=jfc_moderation api=urma_modify_jfc"
+                << " failed, status=" << status << ", errno=" << modify_errno
+                << " (" << urma_errno_text(modify_errno)
+                << "), keep driver default CQ moderation";
     }
     else {
-      ELOG_INFO << "URMA JFC event moderation applied: count="
-                << jfc_moderate_count_
-                << ", period_us=" << jfc_moderate_period_;
+      ELOG_INFO << "[URMA_BONDING] stage=jfc_moderation api=urma_modify_jfc"
+                << " succeeded, status=" << status << ", errno=" << modify_errno
+                << ", moderate_count=" << jfc_moderate_count_
+                << ", moderate_period_us=" << jfc_moderate_period_;
     }
 #else
     static std::atomic_bool moderation_warned{false};
@@ -1615,8 +1671,13 @@ class urma_socket_t {
     coro_io::urma_benchmark_profile::record_since_with_size(
         coro_io::urma_benchmark_profile::stage::client_connect_tcp, tcp_begin,
         0);
-    if (!ec)
+    if (!ec) {
       ec = co_await connect_impl();
+    }
+    else {
+      ELOG_WARN << "[URMA_BONDING] stage=tcp_connect role=client"
+                << ", error_code=" << ec.value() << ", error=" << ec.message();
+    }
     if (ec)
       close();
     co_return ec;
@@ -1632,8 +1693,13 @@ class urma_socket_t {
     coro_io::urma_benchmark_profile::record_since_with_size(
         coro_io::urma_benchmark_profile::stage::client_connect_tcp, tcp_begin,
         0);
-    if (!ec)
+    if (!ec) {
       ec = co_await connect_impl();
+    }
+    else {
+      ELOG_WARN << "[URMA_BONDING] stage=tcp_connect role=client"
+                << ", error_code=" << ec.value() << ", error=" << ec.message();
+    }
     if (ec)
       close();
     co_return ec;
@@ -1641,26 +1707,27 @@ class urma_socket_t {
 
   async_simple::coro::Lazy<std::error_code> accept(
       std::string_view magic = "") noexcept {
+    const handshake_trace trace(state_->socket_, true);
     urma_socket_info peer_info{};
     std::vector<uint8_t> seg_ctx;
-    auto ec = co_await read_handshake(peer_info, seg_ctx, magic);
+    auto ec = co_await read_handshake(trace, peer_info, seg_ctx, magic);
     if (ec)
-      co_return ec;
+      co_return trace.finish("handshake_rx", ec);
 
-    ec = import_peer(peer_info, seg_ctx);
+    ec = import_peer(trace, peer_info, seg_ctx);
     if (ec)
-      co_return ec;
+      co_return trace.finish("import_peer", ec);
     ec = state_->fill_recv_queue();
     if (ec)
-      co_return ec;
+      co_return trace.finish("fill_recv_queue", ec);
 
-    ec = co_await write_handshake();
+    ec = co_await write_handshake(trace);
     if (ec)
-      co_return ec;
+      co_return trace.finish("handshake_tx", ec);
     record_handshake_endpoints();
     finish_handshake_socket();
     state_->start_completion_watch();
-    co_return std::error_code{};
+    co_return trace.finish("ready", {});
   }
 
   async_simple::coro::Lazy<std::error_code> accept(
@@ -1798,8 +1865,42 @@ class urma_socket_t {
   constexpr static auto kUrmaHandshakeHeaderSize =
       kUrmaHandshakePrefix.size() + kUrmaSocketInfoSize.size();
 
+  struct handshake_trace {
+    using clock = std::chrono::steady_clock;
+
+    explicit handshake_trace(const asio::ip::tcp::socket& socket, bool is_server)
+        : server_side(is_server) {
+      std::error_code ec;
+      const auto local = socket.local_endpoint(ec);
+      const auto remote = socket.remote_endpoint(ec);
+      client = server_side ? remote : local;
+      server = server_side ? local : remote;
+    }
+
+    friend std::ostream& operator<<(std::ostream& stream,
+                                    const handshake_trace& trace) {
+      return stream << ", conn_id=" << trace.client << "->" << trace.server
+                    << ", role=" << (trace.server_side ? "server" : "client");
+    }
+
+    std::error_code finish(std::string_view stage, std::error_code ec) const {
+      const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+          clock::now() - start);
+      ELOG_INFO << "[URMA_BONDING] stage=handshake_result" << *this
+                << ", last_stage=" << stage << ", elapsed_us=" << elapsed.count()
+                << ", result=" << (ec ? "failed" : "ready")
+                << ", error_code=" << ec.value() << ", error=" << ec.message();
+      return ec;
+    }
+
+    clock::time_point start = clock::now();
+    asio::ip::tcp::endpoint client;
+    asio::ip::tcp::endpoint server;
+    bool server_side;
+  };
+
   void init(config_t config) {
-    ELOG_INFO << "URMA socket init requested: device=" << config.device_name
+    ELOG_DEBUG << "[URMA_BONDING] stage=socket_init device=" << config.device_name
               << ", eid_index=" << config.eid_index
               << ", tp_type=" << static_cast<int>(config.tp_type)
               << ", cq_size=" << config.cq_size
@@ -1828,15 +1929,6 @@ class urma_socket_t {
          .eid_index = conf_.eid_index});
     if (!device || !device->is_valid() || !device->get_buffer_pool())
       throw std::system_error(std::make_error_code(std::errc::no_such_device));
-    const auto& cap = device->attr().dev_cap;
-    ELOG_INFO << "URMA device capabilities: device=" << device->name()
-              << ", rm_tp_cap=" << cap.rm_tp_cap.value
-              << ", rtp=" << cap.rm_tp_cap.bs.rtp
-              << ", ctp=" << cap.rm_tp_cap.bs.ctp
-              << ", ctp_en=" << cap.feature.bs.ctp_en
-              << ", trans_mode=" << cap.trans_mode
-              << ", max_jfc=" << cap.max_jfc << ", max_jfr=" << cap.max_jfr
-              << ", max_jetty=" << cap.max_jetty;
     if (conf_.tp_type == URMA_CTP && !device->supports_rm_ctp()) {
       ELOG_WARN << "URMA device capability does not report RM CTP support; "
                    "continuing because some providers expose CTP through "
@@ -1892,7 +1984,10 @@ class urma_socket_t {
     return info;
   }
 
-  async_simple::coro::Lazy<std::error_code> write_handshake() {
+  async_simple::coro::Lazy<std::error_code> write_handshake(
+      const handshake_trace& trace) {
+    ELOG_DEBUG << "[URMA_BONDING] stage=handshake_tx export_begin" << trace
+               << ", local_jetty_id=" << state_->local_jetty_id_;
     std::vector<uint8_t> seg_ctx;
     if (!buffer_pool()->export_seg_ctx(seg_ctx))
       co_return std::make_error_code(std::errc::io_error);
@@ -1906,13 +2001,25 @@ class urma_socket_t {
                               kUrmaSocketInfoSize, info);
     const std::array<asio::const_buffer, 2> buffers{
         asio::buffer(bytes), asio::buffer(seg_ctx)};
-    auto [ec, ignored] = co_await coro_io::async_write(state_->socket_, buffers);
+    ELOG_INFO << "[URMA_BONDING] stage=handshake_tx begin" << trace
+              << ", local_eid=" << eid_to_address(info.eid).to_string()
+              << ", local_uasid=" << info.uasid
+              << ", local_jetty_id=" << info.jetty_id
+              << ", tp_type=" << static_cast<unsigned>(info.tp_type)
+              << ", header_bytes=" << bytes.size()
+              << ", seg_context_bytes=" << info.seg_ctx_size
+              << ", jetty_context_bytes=0";
+    auto [ec, written] = co_await coro_io::async_write(state_->socket_, buffers);
+    ELOG_INFO << "[URMA_BONDING] stage=handshake_tx end" << trace
+              << ", bytes_written=" << written << ", error_code=" << ec.value();
     co_return ec;
   }
 
   async_simple::coro::Lazy<std::error_code> read_handshake(
-      urma_socket_info& peer, std::vector<uint8_t>& seg_ctx,
-      std::string_view magic = {}) {
+      const handshake_trace& trace, urma_socket_info& peer,
+      std::vector<uint8_t>& seg_ctx, std::string_view magic = {}) {
+    ELOG_INFO << "[URMA_BONDING] stage=handshake_rx begin" << trace
+              << ", prefetched_bytes=" << magic.size();
     std::array<char, kUrmaHandshakeHeaderSize> bytes{};
     if (magic.size() >= bytes.size() ||
         (!magic.empty() && magic.front() != urma_md5_first_header))
@@ -1921,29 +2028,39 @@ class urma_socket_t {
       std::memcpy(bytes.data(), magic.data(), magic.size());
     auto bytes_read = magic.size();
     if (bytes_read < kUrmaHandshakePrefix.size()) {
-      auto [prefix_ec, ignored_prefix] = co_await coro_io::async_read(
+      auto [prefix_ec, prefix_read] = co_await coro_io::async_read(
           state_->socket_, asio::buffer(bytes.data() + bytes_read,
                                         kUrmaHandshakePrefix.size() - bytes_read));
-      if (prefix_ec)
+      if (prefix_ec) {
+        ELOG_WARN << "[URMA_BONDING] stage=handshake_rx_prefix" << trace
+                  << ", bytes_read=" << bytes_read + prefix_read
+                  << ", error_code=" << prefix_ec.value();
         co_return prefix_ec;
+      }
       bytes_read = kUrmaHandshakePrefix.size();
     }
     if (!std::equal(kUrmaHandshakePrefix.begin(), kUrmaHandshakePrefix.end(),
                     bytes.begin())) {
-      ELOG_WARN << "Invalid URMA handshake magic or protocol version";
+      ELOG_WARN << "[URMA_BONDING] stage=handshake_rx_prefix" << trace
+                << ", invalid magic or version";
       co_return std::make_error_code(std::errc::protocol_error);
     }
-    auto [header_ec, ignored_header] = co_await coro_io::async_read(
+    auto [header_ec, header_read] = co_await coro_io::async_read(
         state_->socket_,
         asio::buffer(bytes.data() + bytes_read, bytes.size() - bytes_read));
-    if (header_ec)
+    if (header_ec) {
+      ELOG_WARN << "[URMA_BONDING] stage=handshake_rx_header" << trace
+                << ", bytes_read=" << bytes_read + header_read
+                << ", error_code=" << header_ec.value();
       co_return header_ec;
+    }
     const auto header = std::span{bytes}.subspan(kUrmaHandshakePrefix.size());
     if (struct_pack::deserialize_to(peer, header))
       co_return std::make_error_code(std::errc::protocol_error);
     if (peer.seg_ctx_size < sizeof(urma_seg_t) ||
         peer.seg_ctx_size > detail::kMaxUrmaSegCtxSize) {
-      ELOG_WARN << "Invalid URMA Segment Context size: " << peer.seg_ctx_size
+      ELOG_WARN << "[URMA_BONDING] stage=handshake_rx_header" << trace
+                << ", invalid seg_context_bytes=" << peer.seg_ctx_size
                 << ", peer_eid=" << eid_to_address(peer.eid).to_string();
       co_return std::make_error_code(std::errc::protocol_error);
     }
@@ -1952,12 +2069,23 @@ class urma_socket_t {
     } catch (const std::bad_alloc&) {
       co_return std::make_error_code(std::errc::not_enough_memory);
     }
-    auto [payload_ec, ignored_payload] =
+    ELOG_INFO << "[URMA_BONDING] stage=handshake_rx_context begin" << trace
+              << ", peer_eid=" << eid_to_address(peer.eid).to_string()
+              << ", peer_uasid=" << peer.uasid << ", peer_jetty_id=" << peer.jetty_id
+              << ", tp_type=" << static_cast<unsigned>(peer.tp_type)
+              << ", header_bytes=" << bytes_read + header_read
+              << ", seg_context_bytes=" << peer.seg_ctx_size
+              << ", jetty_context_bytes=0";
+    auto [payload_ec, payload_read] =
         co_await coro_io::async_read(state_->socket_, asio::buffer(seg_ctx));
+    ELOG_INFO << "[URMA_BONDING] stage=handshake_rx_context end" << trace
+              << ", bytes_read=" << payload_read
+              << ", error_code=" << payload_ec.value();
     co_return payload_ec;
   }
 
-  std::error_code import_peer(const urma_socket_info& peer,
+  std::error_code import_peer(const handshake_trace& trace,
+                              const urma_socket_info& peer,
                               const std::vector<uint8_t>& seg_ctx) {
     // The handshake may resume after close(), when the local jetty is already
     // draining or deleted (the bonding import below needs it).
@@ -1970,8 +2098,8 @@ class urma_socket_t {
     remote.trans_mode = URMA_TM_RM;
     remote.type = URMA_JETTY;
     if (peer.tp_type > static_cast<uint8_t>(URMA_UTP)) {
-      ELOG_ERROR << "invalid remote URMA TP type: "
-                 << static_cast<unsigned>(peer.tp_type);
+      ELOG_ERROR << "[URMA_BONDING] stage=import_peer" << trace
+                 << ", invalid remote tp_type=" << static_cast<unsigned>(peer.tp_type);
       return std::make_error_code(std::errc::protocol_error);
     }
     remote.tp_type = static_cast<urma_tp_type_t>(peer.tp_type);
@@ -1993,13 +2121,21 @@ class urma_socket_t {
     detail::urma_seg_ctx_ptr context(
         static_cast<urma_seg_t*>(std::malloc(seg_ctx.size())), &std::free);
     if (!context) {
-      ELOG_ERROR << "Cannot allocate URMA Segment Context: size="
-                 << seg_ctx.size()
+      ELOG_ERROR << "[URMA_BONDING] stage=seg_import" << trace
+                 << ", cannot allocate context, context_bytes=" << seg_ctx.size()
                  << ", peer_eid=" << eid_to_address(peer.eid).to_string();
       return std::make_error_code(std::errc::not_enough_memory);
     }
     // The SDK owns the format of the provider-specific Context bytes.
     std::memcpy(context.get(), seg_ctx.data(), seg_ctx.size());
+    ELOG_INFO << "[URMA_BONDING] stage=seg_import api=urma_import_seg begin" << trace
+              << ", peer_eid=" << eid_to_address(peer.eid).to_string()
+              << ", context_bytes=" << seg_ctx.size()
+              << ", seg_eid=" << eid_to_address(context->ubva.eid.raw).to_string()
+              << ", seg_uasid=" << static_cast<uint32_t>(context->ubva.uasid)
+              << ", seg_len=" << context->len
+              << ", seg_va=" << static_cast<uint64_t>(context->ubva.va)
+              << ", addr=0, token_supplied=true, import_flags=" << seg_flag.value;
     errno = 0;
     auto* imported_seg = urma_import_seg(
         state_->device_->context(), context.get(), &seg_token, 0, seg_flag);
@@ -2009,54 +2145,101 @@ class urma_socket_t {
       context.reset();
       state_->remote_seg_.reset();
       state_->remote_seg_ctx_.reset();
-      ELOG_WARN << "urma_import_seg failed: errno=" << import_seg_errno
-                << ", error="
-                << (import_seg_errno != 0 ? std::strerror(import_seg_errno)
-                                          : "errno not set")
+      ELOG_WARN << "[URMA_BONDING] stage=seg_import api=urma_import_seg" << trace
+                << ", result=null, errno=" << import_seg_errno
+                << " (" << detail::urma_errno_text(import_seg_errno) << ")"
                 << ", peer_eid=" << eid_to_address(peer.eid).to_string()
-                << ", context_size=" << seg_ctx.size()
+                << ", context_bytes=" << seg_ctx.size()
                 << ", continuing with urma_import_jetty";
     }
     else {
       // Unimport any previous segment before replacing its Context.
       state_->remote_seg_.reset(imported_seg);
       state_->remote_seg_ctx_ = std::move(context);
-      ELOG_INFO << "urma_import_seg succeeded for peer EID="
-                << eid_to_address(peer.eid).to_string()
-                << ", context_size=" << seg_ctx.size();
+      ELOG_INFO << "[URMA_BONDING] stage=seg_import api=urma_import_seg" << trace
+                << ", result=success, errno=" << import_seg_errno
+                << ", peer_eid=" << eid_to_address(peer.eid).to_string()
+                << ", context_bytes=" << seg_ctx.size();
     }
 
     urma_token_t token{};
     token.token = kUrmaTokenValue;
-    errno = 0;
-    state_->remote_jetty_.reset(
-        urma_import_jetty(state_->device_->context(), &remote, &token));
+    const auto jetty_user_info = [](const auto& flag) {
+      if constexpr (requires { flag.bs.has_user_info; }) {
+        return flag.bs.has_user_info != 0 ? "true" : "false";
+      }
+      return "unavailable";
+    };
+    int import_jetty_errno = 0;
+    std::string_view import_jetty_stage;
+    auto import_jetty = [&](std::string_view stage, urma_rjetty_t& target,
+                            const urma_jetty_t* extension_jetty) {
+      import_jetty_stage = stage;
+      ELOG_INFO << "[URMA_BONDING] stage=" << stage << " api=urma_import_jetty begin"
+                << trace << ", device=" << state_->device_->name()
+                << ", local_eid=" << state_->device_->eid_string()
+                << ", local_uasid=" << state_->local_jetty_uasid_
+                << ", local_jetty_id=" << state_->local_jetty_id_
+                << ", remote_eid=" << eid_to_address(target.jetty_id.eid.raw).to_string()
+                << ", remote_uasid=" << target.jetty_id.uasid
+                << ", remote_jetty_id=" << target.jetty_id.id
+                << ", trans_mode=" << target.trans_mode << ", tp_type=" << target.tp_type
+                << ", type=" << target.type << ", policy=" << target.policy
+                << ", flags=" << target.flag.value
+                << ", token_supplied=true, token_policy=" << target.flag.bs.token_policy
+                << ", order_type=" << target.flag.bs.order_type
+                << ", share_tp=" << target.flag.bs.share_tp
+                << ", has_drv_ext=" << target.flag.bs.has_drv_ext
+                << ", has_user_info=" << jetty_user_info(target.flag)
+                << ", extension_has_local_jetty=" << (extension_jetty != nullptr)
+                << ", extension_local_jetty_id="
+                << (extension_jetty ? extension_jetty->jetty_id.id : 0);
+      const auto begin = handshake_trace::clock::now();
+      errno = 0;
+      auto* imported =
+          urma_import_jetty(state_->device_->context(), &target, &token);
+      import_jetty_errno = errno;
+      const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+          handshake_trace::clock::now() - begin);
+      state_->remote_jetty_.reset(imported);
+      if (!imported) {
+        ELOG_WARN << "[URMA_BONDING] stage=" << stage << " api=urma_import_jetty"
+                  << trace << ", result=null, errno=" << import_jetty_errno
+                  << " (" << detail::urma_errno_text(import_jetty_errno) << ")"
+                  << ", elapsed_us=" << elapsed.count();
+      }
+      else {
+        ELOG_INFO << "[URMA_BONDING] stage=" << stage << " api=urma_import_jetty"
+                  << trace << ", result=success, errno=" << import_jetty_errno
+                  << ", elapsed_us=" << elapsed.count();
+      }
+    };
+    import_jetty("jetty_import_plain", remote, nullptr);
     // If plain import fails on a bonding device, retry with the bonding
     // extension (has_drv_ext=1 + local jetty).
     if (!state_->remote_jetty_ &&
         state_->device_->name().compare(0, 7, "bonding") == 0 &&
         remote.trans_mode == URMA_TM_RM) {
-      ELOG_WARN << "plain urma_import_jetty failed: errno=" << errno
-                << ", retrying with bonding extension";
       bondp_rjetty_t bondp_rjetty{};
       bondp_rjetty.base = remote;
       bondp_rjetty.base.flag.bs.has_drv_ext = 1;
       bondp_rjetty.jetty = state_->jetty_.get();
-      errno = 0;
-      state_->remote_jetty_.reset(urma_import_jetty(
-          state_->device_->context(), &bondp_rjetty.base, &token));
+      import_jetty("jetty_import_bonding", bondp_rjetty.base, bondp_rjetty.jetty);
     }
     if (!state_->remote_jetty_) {
-      auto error = errno != 0
-                       ? std::error_code(errno, std::generic_category())
-                       : std::make_error_code(std::errc::connection_refused);
-      ELOG_ERROR << "urma_import_jetty failed: " << error.message()
-                 << ", errno=" << errno
+      const auto error =
+          import_jetty_errno != 0
+              ? std::error_code(import_jetty_errno, std::generic_category())
+              : std::make_error_code(std::errc::connection_refused);
+      ELOG_ERROR << "[URMA_BONDING] stage=jetty_import_failed api=urma_import_jetty"
+                 << trace << ", last_attempt=" << import_jetty_stage
                  << ", remote_eid=" << eid_to_address(peer.eid).to_string()
                  << ", remote_uasid=" << peer.uasid
                  << ", remote_jetty_id=" << peer.jetty_id
                  << ", trans_mode=" << remote.trans_mode
-                 << ", tp_type=" << remote.tp_type;
+                 << ", tp_type=" << static_cast<unsigned>(peer.tp_type)
+                 << ", errno=" << import_jetty_errno
+                 << ", error_code=" << error.value() << ", error=" << error.message();
       return error;
     }
     remote_jetty_id_ = peer.jetty_id;
@@ -2079,27 +2262,28 @@ class urma_socket_t {
     auto handshake_begin = coro_io::urma_benchmark_profile::enabled()
                                ? coro_io::urma_benchmark_profile::now_ns()
                                : 0;
+    const handshake_trace trace(state_->socket_, false);
     auto ec = state_->fill_recv_queue();
     if (ec)
-      co_return ec;
-    ec = co_await write_handshake();
+      co_return trace.finish("fill_recv_queue", ec);
+    ec = co_await write_handshake(trace);
     if (ec)
-      co_return ec;
+      co_return trace.finish("handshake_tx", ec);
     urma_socket_info peer{};
     std::vector<uint8_t> seg_ctx;
-    ec = co_await read_handshake(peer, seg_ctx);
+    ec = co_await read_handshake(trace, peer, seg_ctx);
     if (ec)
-      co_return ec;
-    ec = import_peer(peer, seg_ctx);
+      co_return trace.finish("handshake_rx", ec);
+    ec = import_peer(trace, peer, seg_ctx);
     if (ec)
-      co_return ec;
+      co_return trace.finish("import_peer", ec);
     record_handshake_endpoints();
     finish_handshake_socket();
     coro_io::urma_benchmark_profile::record_since_with_size(
         coro_io::urma_benchmark_profile::stage::client_connect_handshake,
         handshake_begin, 0);
     state_->start_completion_watch();
-    co_return std::error_code{};
+    co_return trace.finish("ready", {});
   }
 
   void record_handshake_endpoints() {

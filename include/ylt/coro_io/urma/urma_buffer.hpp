@@ -32,6 +32,7 @@
 #include <mutex>
 #include <new>
 #include <queue>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -52,6 +53,11 @@ inline constexpr uint32_t kUrmaTokenValue = 0xACFE;
 namespace detail {
 // YLT handshake limit for the full Context, including provider extensions.
 inline constexpr uint32_t kMaxUrmaSegCtxSize = 64 * 1024;
+
+inline std::string urma_errno_text(int error) {
+  return error != 0 ? std::error_code(error, std::generic_category()).message()
+                    : "errno not set";
+}
 }  // namespace detail
 #endif
 
@@ -136,31 +142,42 @@ inline bool urma_buffer_pool_t::export_seg_ctx(std::vector<uint8_t>& out) const 
   out.clear();
   auto* target_seg = static_cast<urma_target_seg_t*>(seg_);
   if (!target_seg) {
-    ELOG_ERROR << "Cannot export URMA Segment Context without a registered pool";
+    ELOG_ERROR << "[URMA_BONDING] stage=seg_export no registered pool";
     return false;
   }
-
-  urma_seg_t* raw_ctx = nullptr;
-  uint32_t ctx_size = 0;
-  const auto status = urma_get_seg_ctx(target_seg, &raw_ctx, &ctx_size);
-  std::unique_ptr<urma_seg_t, decltype(&urma_put_seg_ctx)> ctx(
-      raw_ctx, &urma_put_seg_ctx);
 
   const auto& ubva = target_seg->seg.ubva;
   char eid[INET6_ADDRSTRLEN]{};
   const char* eid_text = ::inet_ntop(AF_INET6, ubva.eid.raw, eid, sizeof(eid));
+  ELOG_DEBUG << "[URMA_BONDING] stage=seg_export api=urma_get_seg_ctx begin"
+             << ", va=" << static_cast<uint64_t>(ubva.va) << ", len=" << target_seg->seg.len
+             << ", eid=" << (eid_text ? eid_text : "unknown");
+  urma_seg_t* raw_ctx = nullptr;
+  uint32_t ctx_size = 0;
+  errno = 0;
+  const auto status = urma_get_seg_ctx(target_seg, &raw_ctx, &ctx_size);
+  const int get_errno = errno;
+  std::unique_ptr<urma_seg_t, decltype(&urma_put_seg_ctx)> ctx(
+      raw_ctx, &urma_put_seg_ctx);
   if (status != URMA_SUCCESS || !ctx || ctx_size < sizeof(urma_seg_t) ||
       ctx_size > detail::kMaxUrmaSegCtxSize) {
-    ELOG_ERROR << "urma_get_seg_ctx failed or returned an invalid Context"
-               << ", status=" << status << ", context_size=" << ctx_size
-               << ", has_context=" << static_cast<bool>(ctx) << ", va=0x"
-               << std::hex << ubva.va << std::dec
+    ELOG_ERROR << "[URMA_BONDING] stage=seg_export api=urma_get_seg_ctx"
+               << " failed or returned an invalid Context, status=" << status
+               << ", errno=" << get_errno << " ("
+               << detail::urma_errno_text(get_errno)
+               << "), context_bytes=" << ctx_size
+               << ", has_context=" << static_cast<bool>(ctx)
+               << ", va=" << static_cast<uint64_t>(ubva.va)
+               << ", len=" << target_seg->seg.len
                << ", eid=" << (eid_text ? eid_text : "unknown");
     return false;
   }
 
-  ELOG_INFO << "urma_get_seg_ctx succeeded: context_size=" << ctx_size
-            << ", va=0x" << std::hex << ubva.va << std::dec
+  ELOG_INFO << "[URMA_BONDING] stage=seg_export api=urma_get_seg_ctx"
+            << " succeeded, status=" << status << ", errno=" << get_errno
+            << ", context_bytes=" << ctx_size
+            << ", va=" << static_cast<uint64_t>(ubva.va)
+            << ", len=" << target_seg->seg.len
             << ", eid=" << (eid_text ? eid_text : "unknown");
   try {
     out.resize(ctx_size);
@@ -227,19 +244,26 @@ inline bool urma_buffer_pool_t::init_buffers() {
   seg_cfg.user_ctx = reinterpret_cast<uint64_t>(base_addr_);
   seg_cfg.iova = 0;
 
+  ELOG_DEBUG << "[URMA_BONDING] stage=seg_register api=urma_register_seg begin"
+             << ", address=" << base_addr_ << ", length=" << seg_cfg.len
+             << ", alignment=" << page_size << ", flags=" << flag.value;
   errno = 0;
   seg_ = urma_register_seg(reinterpret_cast<urma_context_t*>(ctx_), &seg_cfg);
+  const int register_errno = errno;
   if (!seg_) {
-    auto error = std::error_code(errno, std::generic_category());
-    ELOG_ERROR << "urma_register_seg failed: errno=" << errno << " ("
-               << error.message() << ")"
+    ELOG_ERROR << "[URMA_BONDING] stage=seg_register api=urma_register_seg"
+               << " result=null, errno=" << register_errno << " ("
+               << detail::urma_errno_text(register_errno) << ")"
                << ", address=" << base_addr_ << ", length=" << seg_cfg.len
-               << ", alignment=" << page_size << ", access=" << flag.bs.access;
+               << ", alignment=" << page_size << ", flags=" << flag.value;
     ::munmap(base_addr_, allocation_size_);
     base_addr_ = nullptr;
     allocation_size_ = 0;
     return false;
   }
+  ELOG_INFO << "[URMA_BONDING] stage=seg_register api=urma_register_seg"
+            << " succeeded, errno=" << register_errno << ", address=" << base_addr_
+            << ", length=" << seg_cfg.len << ", flags=" << flag.value;
 
   auto* base = static_cast<char*>(base_addr_);
   in_use_.assign(config_.buffer_count, 0);

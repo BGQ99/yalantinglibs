@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <memory>
@@ -199,10 +200,19 @@ inline bool urma_device_wrapper_t::init(const std::string& device_name,
   name_ = device_name;
   eid_index_ = eid_index;
 
+  ELOG_INFO << "[URMA_BONDING] stage=device_init begin, requested_device="
+            << device_name << ", requested_eid_index=" << eid_index
+            << ", configured_bond_mode=" << bond_mode_
+            << ", configured_bond_level=" << bond_level_;
   int num_devices = 0;
+  errno = 0;
   ::urma_device_t** devices = urma_get_device_list(&num_devices);
+  const int devices_errno = errno;
   if (!devices || num_devices <= 0) {
-    ELOG_ERROR << "urma_get_device_list failed";
+    ELOG_ERROR << "[URMA_BONDING] stage=device_init api=urma_get_device_list"
+               << " failed, has_list=" << (devices != nullptr)
+               << ", device_count=" << num_devices << ", errno=" << devices_errno
+               << " (" << detail::urma_errno_text(devices_errno) << ")";
     return false;
   }
 
@@ -215,7 +225,9 @@ inline bool urma_device_wrapper_t::init(const std::string& device_name,
   }
 
   if (!found_device) {
-    ELOG_ERROR << "URMA device not found: " << device_name;
+    ELOG_ERROR << "[URMA_BONDING] stage=device_init device not found"
+               << ", requested_device=" << device_name
+               << ", device_count=" << num_devices;
     urma_free_device_list(devices);
     return false;
   }
@@ -223,10 +235,19 @@ inline bool urma_device_wrapper_t::init(const std::string& device_name,
   device_ptr_ = found_device;
   name_ = found_device->name;
 
+  ELOG_DEBUG << "[URMA_BONDING] stage=device_init api=urma_get_device_list"
+             << " succeeded, count=" << num_devices << ", errno=" << devices_errno;
+  ELOG_DEBUG << "[URMA_BONDING] stage=device_init api=urma_get_eid_list begin"
+             << ", device=" << name_;
   uint32_t eid_cnt = 0;
+  errno = 0;
   urma_eid_info_t* eid_list = urma_get_eid_list(device_ptr_, &eid_cnt);
+  const int eid_errno = errno;
   if (!eid_list || eid_cnt == 0) {
-    ELOG_ERROR << "urma_get_eid_list failed";
+    ELOG_ERROR << "[URMA_BONDING] stage=device_init api=urma_get_eid_list"
+               << " failed, device=" << name_ << ", has_list=" << (eid_list != nullptr)
+               << ", eid_count=" << eid_cnt << ", errno=" << eid_errno
+               << " (" << detail::urma_errno_text(eid_errno) << ")";
     urma_free_device_list(devices);
     return false;
   }
@@ -248,12 +269,26 @@ inline bool urma_device_wrapper_t::init(const std::string& device_name,
   eid_index_ = static_cast<int>(eid_list[eid_slot].eid_index);
   urma_free_eid_list(eid_list);
 
+  ELOG_DEBUG << "[URMA_BONDING] stage=device_init api=urma_get_eid_list"
+             << " succeeded, count=" << eid_cnt << ", errno=" << eid_errno;
+  ELOG_DEBUG << "[URMA_BONDING] stage=device_init api=urma_create_context begin"
+             << ", device=" << name_ << ", eid_index=" << eid_index_
+             << ", eid=" << eid_string();
+  errno = 0;
   context_ = urma_create_context(device_ptr_, eid_index_);
+  const int context_errno = errno;
   if (!context_) {
-    ELOG_ERROR << "urma_create_context failed";
+    ELOG_ERROR << "[URMA_BONDING] stage=device_init api=urma_create_context"
+               << " result=null, device=" << name_ << ", eid_index=" << eid_index_
+               << ", errno=" << context_errno << " ("
+               << detail::urma_errno_text(context_errno) << ")";
     urma_free_device_list(devices);
     return false;
   }
+  ELOG_INFO << "[URMA_BONDING] stage=device_init api=urma_create_context"
+            << " succeeded, device=" << name_ << ", eid_index=" << eid_index_
+            << ", eid=" << eid_string() << ", uasid=" << uasid()
+            << ", errno=" << context_errno;
 
   // Bonding devices default to STANDALONE+PORT level
   // (bondp_provider_ops.c:514), which enables multiple port-EID devices. Under
@@ -274,29 +309,59 @@ inline bool urma_device_wrapper_t::init(const std::string& device_name,
         .opcode = BONDP_USER_CTL_SET_BONDING_MODE,
     };
     urma_user_ctl_out_t ctl_out = {};
+    ELOG_DEBUG << "[URMA_BONDING] stage=bond_mode api=urma_user_ctl begin"
+               << ", device=" << name_ << ", opcode=" << ctl_in.opcode
+               << ", bond_mode=" << bond_mode_ << ", bond_level=" << bond_level_
+               << ", arg_bytes=" << ctl_in.len;
+    errno = 0;
     urma_status_t st = urma_user_ctl(context_, &ctl_in, &ctl_out);
+    const int ctl_errno = errno;
     if (st != URMA_SUCCESS) {
-      ELOG_ERROR << "urma_user_ctl(SET_BONDING_MODE) failed: status=" << st
-                 << ", dev=" << name_
-                 << " (requires context refcount==1, before any resource "
-                    "creation; check that no seg/jfc/jfr is created first)";
+      ELOG_ERROR << "[URMA_BONDING] stage=bond_mode api=urma_user_ctl"
+                 << " failed, status=" << st << ", errno=" << ctl_errno
+                 << " (" << detail::urma_errno_text(ctl_errno) << ")"
+                 << ", device=" << name_ << ", bond_mode=" << bond_mode_
+                 << ", bond_level=" << bond_level_;
       urma_delete_context(context_);
       context_ = nullptr;
       urma_free_device_list(devices);
       return false;
     }
-    ELOG_INFO << "bonding mode set: mode=" << bond_mode_
-              << ", level=" << bond_level_ << ", dev=" << name_;
+    ELOG_INFO << "[URMA_BONDING] stage=bond_mode api=urma_user_ctl"
+              << " succeeded, status=" << st << ", errno=" << ctl_errno
+              << ", device=" << name_ << ", bond_mode=" << bond_mode_
+              << ", bond_level=" << bond_level_;
   }
 
-  if (urma_query_device(device_ptr_, &device_attr_) != 0) {
-    ELOG_ERROR << "urma_query_device failed";
+  ELOG_DEBUG << "[URMA_BONDING] stage=device_caps api=urma_query_device begin"
+             << ", device=" << name_;
+  errno = 0;
+  const auto query_status = urma_query_device(device_ptr_, &device_attr_);
+  const int query_errno = errno;
+  if (query_status != 0) {
+    ELOG_ERROR << "[URMA_BONDING] stage=device_caps api=urma_query_device"
+               << " failed, device=" << name_ << ", status=" << query_status
+               << ", errno=" << query_errno << " ("
+               << detail::urma_errno_text(query_errno) << ")";
     urma_delete_context(context_);
     context_ = nullptr;
     urma_free_device_list(devices);
     return false;
   }
 
+  const auto& cap = device_attr_.dev_cap;
+  ELOG_INFO << "[URMA_BONDING] stage=device_caps api=urma_query_device"
+            << " succeeded, device=" << name_ << ", status=" << query_status
+            << ", errno=" << query_errno << ", transport=" << device_ptr_->type
+            << ", trans_mode_mask=" << cap.trans_mode
+            << ", rm=" << ((cap.trans_mode & URMA_TM_RM) != 0)
+            << ", rc=" << ((cap.trans_mode & URMA_TM_RC) != 0)
+            << ", um=" << ((cap.trans_mode & URMA_TM_UM) != 0)
+            << ", rm_rtp=" << cap.rm_tp_cap.bs.rtp
+            << ", rm_ctp=" << cap.rm_tp_cap.bs.ctp
+            << ", ctp_en=" << cap.feature.bs.ctp_en
+            << ", max_jfc=" << cap.max_jfc << ", max_jfr=" << cap.max_jfr
+            << ", max_jetty=" << cap.max_jetty;
   urma_free_device_list(devices);
   // The watcher thread starts with the first subscription.
   async_events_ = std::make_shared<urma_async_event_hub>(context_);
@@ -378,10 +443,19 @@ inline bool urma_device_manager::init_locked() {
   if (initialized_)
     return true;
   urma_init_attr_t init_attr = {};
+  ELOG_DEBUG << "[URMA_BONDING] stage=provider_init api=urma_init begin";
+  errno = 0;
   auto status = urma_init(&init_attr);
+  const int init_errno = errno;
   if (status != URMA_SUCCESS && status != URMA_EEXIST) {
-    ELOG_WARN << "urma_init returned " << status
+    ELOG_WARN << "[URMA_BONDING] stage=provider_init api=urma_init"
+              << " status=" << status << ", errno=" << init_errno
+              << " (" << detail::urma_errno_text(init_errno) << ")"
               << ", attempting to continue (provider may already be loaded)";
+  }
+  else {
+    ELOG_INFO << "[URMA_BONDING] stage=provider_init api=urma_init"
+              << " status=" << status << ", errno=" << init_errno;
   }
   // Even if urma_init returns URMA_FAIL (no provider opened), the device list
   // may already be populated by a prior caller (e.g. Mooncake TransferEngine)
