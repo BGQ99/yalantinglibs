@@ -2214,17 +2214,31 @@ class urma_socket_t {
                   << ", elapsed_us=" << elapsed.count();
       }
     };
-    import_jetty("jetty_import_plain", remote, nullptr);
-    // If plain import fails on a bonding device, retry with the bonding
-    // extension (has_drv_ext=1 + local jetty).
-    if (!state_->remote_jetty_ &&
-        state_->device_->name().compare(0, 7, "bonding") == 0 &&
-        remote.trans_mode == URMA_TM_RM) {
+    const bool bonding_device =
+        state_->device_->name().compare(0, 7, "bonding") == 0;
+    const auto import_bonding_jetty = [&](std::string_view stage) {
       bondp_rjetty_t bondp_rjetty{};
       bondp_rjetty.base = remote;
       bondp_rjetty.base.flag.bs.has_drv_ext = 1;
       bondp_rjetty.jetty = state_->jetty_.get();
-      import_jetty("jetty_import_bonding", bondp_rjetty.base, bondp_rjetty.jetty);
+      import_jetty(stage, bondp_rjetty.base, bondp_rjetty.jetty);
+    };
+
+    // Read once per process so the diagnostic mode stays fixed for a run.
+    static const bool bonding_import_first = [] {
+      const char* value = std::getenv("YLT_URMA_BONDING_IMPORT_FIRST");
+      return value && std::string_view(value) == "1";
+    }();
+    if (bonding_import_first && bonding_device &&
+        remote.trans_mode == URMA_TM_RM) {
+      import_bonding_jetty("jetty_import_bonding_first");
+    }
+    else {
+      import_jetty("jetty_import_plain", remote, nullptr);
+      if (!state_->remote_jetty_ && bonding_device &&
+          remote.trans_mode == URMA_TM_RM) {
+        import_bonding_jetty("jetty_import_bonding");
+      }
     }
     if (!state_->remote_jetty_) {
       const auto error =
