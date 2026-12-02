@@ -126,12 +126,12 @@ Throughput only:
 --max-memory-mib <n>     URMA buffer pool memory per process. Default 256,
                          auto-raised when payload/connections need more
 --shared-jfc <true|false> One JFC per io_context shared by all its
-                         connections (URMA_RPC_SHARED_JFC). Default true.
+                         connections (MC_YLT_URMA_SHARED_JFC). Default true.
                          Poll mode only: it selects --event-mode false
                          unless --event-mode is given
 --shared-jfc-idle-us <n> Microseconds without a completion before the shared
                          poll loop sleeps on the completion event
-                         (URMA_RPC_SHARED_JFC_IDLE_US). 0 = always spin.
+                         (MC_YLT_URMA_SHARED_JFC_IDLE_US). 0 = always spin.
                          Default 1000
 --event-mode <true|false> URMA event-driven completion. Default true, or
                          false when --shared-jfc is true
@@ -173,7 +173,7 @@ Server-only option:
 - Completion detection defaults to poll mode with a shared JFC per io_context
   (`--shared-jfc true`): one poll loop per server/client thread instead of
   one per connection, and the loop sleeps on the JFC's completion event after
-  `URMA_RPC_SHARED_JFC_IDLE_US` (default 1000) without completions, so idle
+  `MC_YLT_URMA_SHARED_JFC_IDLE_US` (default 1000) without completions, so idle
   threads do not keep a core busy. The benchmark prints the mode it runs at
   startup. Use `--shared-jfc false` for the previous one-JFC-per-connection
   behavior, and `--event-mode true` for event-driven completion.

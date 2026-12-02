@@ -78,7 +78,7 @@ struct options_t {
   // mode, so it also selects --event-mode false unless that was given.
   bool shared_jfc = true;
   // Shared JFC only: microseconds without a completion before the poll loop
-  // sleeps on the JFC's completion event (URMA_RPC_SHARED_JFC_IDLE_US).
+  // sleeps on the JFC's completion event (MC_YLT_URMA_SHARED_JFC_IDLE_US).
   // 0 = always spin; -1 = keep the library default (1000).
   int64_t shared_jfc_idle_us = -1;
   uint32_t payload_size = 64;
@@ -116,21 +116,24 @@ void set_process_env(const char* name, const std::string& value) {
 }
 
 void configure_urma_rpc_env(const options_t& opt) {
-  set_process_env("URMA_RPC_ENABLE", "1");
-  set_process_env("URMA_RPC_DEVICE", opt.device);
-  set_process_env("URMA_RPC_EID_INDEX", std::to_string(opt.eid_index));
-  set_process_env("URMA_RPC_CQ_SIZE", std::to_string(opt.queue_depth * 2 + 8));
-  set_process_env("URMA_RPC_RECV_BUFFER_CNT", std::to_string(opt.queue_depth));
-  set_process_env("URMA_RPC_SEND_BUFFER_CNT", std::to_string(opt.queue_depth));
-  set_process_env("URMA_RPC_BUFFER_SIZE", std::to_string(opt.buffer_size));
-  set_process_env("URMA_RPC_MAX_MEMORY_USAGE",
+  set_process_env("MC_YLT_URMA_ENABLE", "1");
+  set_process_env("MC_YLT_URMA_DEVICE", opt.device);
+  set_process_env("MC_YLT_URMA_EID_INDEX", std::to_string(opt.eid_index));
+  set_process_env("MC_YLT_URMA_CQ_SIZE",
+                  std::to_string(opt.queue_depth * 2 + 8));
+  set_process_env("MC_YLT_URMA_RECV_BUFFER_CNT",
+                  std::to_string(opt.queue_depth));
+  set_process_env("MC_YLT_URMA_SEND_BUFFER_CNT",
+                  std::to_string(opt.queue_depth));
+  set_process_env("MC_YLT_URMA_BUFFER_SIZE", std::to_string(opt.buffer_size));
+  set_process_env("MC_YLT_URMA_MAX_MEMORY_USAGE",
                   std::to_string(effective_pool_memory_usage(opt)));
-  set_process_env("URMA_RPC_TP_TYPE", "ctp");
-  set_process_env("URMA_RPC_PRIORITY", std::to_string(opt.priority));
-  set_process_env("URMA_RPC_EVENT_MODE", opt.event_mode);
-  set_process_env("URMA_RPC_SHARED_JFC", opt.shared_jfc ? "1" : "0");
+  set_process_env("MC_YLT_URMA_TP_TYPE", "ctp");
+  set_process_env("MC_YLT_URMA_PRIORITY", std::to_string(opt.priority));
+  set_process_env("MC_YLT_URMA_EVENT_MODE", opt.event_mode);
+  set_process_env("MC_YLT_URMA_SHARED_JFC", opt.shared_jfc ? "1" : "0");
   if (opt.shared_jfc_idle_us >= 0) {
-    set_process_env("URMA_RPC_SHARED_JFC_IDLE_US",
+    set_process_env("MC_YLT_URMA_SHARED_JFC_IDLE_US",
                     std::to_string(opt.shared_jfc_idle_us));
   }
 }
@@ -159,9 +162,9 @@ void print_usage(const char* program) {
       << "  --event-mode <true|false> URMA event mode. Default true, or "
          "false with --shared-jfc true\n"
       << "  --shared-jfc <true|false> One JFC per io_context (poll mode "
-         "only; sets URMA_RPC_SHARED_JFC). Default true\n"
+         "only; sets MC_YLT_URMA_SHARED_JFC). Default true\n"
       << "  --shared-jfc-idle-us <n> Idle time before the shared poll loop "
-         "sleeps; 0 = always spin (sets URMA_RPC_SHARED_JFC_IDLE_US). "
+         "sleeps; 0 = always spin (sets MC_YLT_URMA_SHARED_JFC_IDLE_US). "
          "Default 1000\n"
       << "  --profile                Enable in-memory stage latency profiling. "
          "Default off\n"

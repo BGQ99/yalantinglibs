@@ -22,7 +22,7 @@ graph TB
         BIZ["call / call_for / handler<br/>用户接口零改动"]
     end
     subgraph L2["coro_rpc 传输选择层"]
-        SEL["TCP / IBV / URMA / SSL variant<br/>显式: client.init_urma(cfg)<br/>自动: URMA_RPC_ENABLE=1 环境变量探测升级"]
+        SEL["TCP / IBV / URMA / SSL variant<br/>显式: client.init_urma(cfg)<br/>自动: MC_YLT_URMA_ENABLE=1 环境变量探测升级"]
     end
     subgraph L3["coro_io::urma_socket_t — 本提案核心"]
         SOC["异步协程化 socket<br/>connect/accept: TCP 握手 → magic byte 升级<br/>async_read / async_write 协程接口<br/>事件驱动完成轮询 + 自旋快路径"]
@@ -50,7 +50,7 @@ graph TB
 编译开关 `YLT_ENABLE_URMA=ON`，运行期两种启用方式：
 
 1. **显式 API**：`client.init_urma(cfg)` / `server.init_urma(cfg)`，适合需要精细配置的场景。
-2. **环境变量自动升级**（推荐）：设置 `URMA_RPC_ENABLE=1`，coro_rpc 在默认 TCP 配置下自动探测设备并升级；显式选择 IBV/SSL/URMA 时不覆盖。探测失败自动回退 TCP，**不抛异常、不影响可构造性**。
+2. **环境变量自动升级**（推荐）：设置 `MC_YLT_URMA_ENABLE=1`，coro_rpc 在默认 TCP 配置下自动探测设备并升级；显式选择 IBV/SSL/URMA 时不覆盖。探测失败自动回退 TCP，**不抛异常、不影响可构造性**。
 
 服务端复用现有 TCP listener，通过首字节 magic number 嗅探（与 IBV 升级路径同构）触发 `update_to_urma()`，无需单独端口。
 
@@ -58,7 +58,7 @@ graph TB
 
 1. **TCP 握手 + magic byte 升级**：URMA 复用 coro_rpc 现有 TCP listener，连接建立后通过首字节嗅探升级到 URMA，与 IBV/RDMA 升级路径同构，不引入额外端口与监听线程。
 2. **事件驱动完成轮询 + 自旋快路径**：基于 JFCE event fd 的事件循环，收到事件后短暂自旋（busy_poll_budget）捕获后续 CQE 突发，兼顾低延迟与空闲 CPU。事件模式初始化失败时回退到 timer busy-poll，逐层降级。
-3. **优雅降级链**：`URMA_RPC_ENABLE` 未设或探测失败回退 TCP；显式选择 IBV/SSL 时不覆盖。任何一层失败都不阻塞上层可用。
+3. **优雅降级链**：`MC_YLT_URMA_ENABLE` 未设或探测失败回退 TCP；显式选择 IBV/SSL 时不覆盖。任何一层失败都不阻塞上层可用。
 4. **单段注册 + 切片 buffer pool**：一次性 `register_seg` 注册大段内存再切片为固定大小 buffer，避免逐 4KB 注册开销；64 路分片 free-list 降低多线程竞争。
 5. **零拷贝 attachment**：大附件以 `owned_data_view` 直接指向 URMA recv buffer 交到 handler，RAII 析构归还池，消除 payload memcpy。
 

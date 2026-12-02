@@ -43,15 +43,15 @@ void set_process_env(const char* name, const std::string& value) {
 }
 
 void configure_urma_rpc_auto_env() {
-  set_process_env("URMA_RPC_ENABLE", "1");
-  set_process_env("URMA_RPC_DEVICE", "bonding_dev_0");
-  set_process_env("URMA_RPC_EID_INDEX", "0");
-  set_process_env("URMA_RPC_RECV_BUFFER_CNT", "64");
-  set_process_env("URMA_RPC_SEND_BUFFER_CNT", "64");
-  set_process_env("URMA_RPC_BUFFER_SIZE", std::to_string(4 * 1024));
-  set_process_env("URMA_RPC_MAX_MEMORY_USAGE",
+  set_process_env("MC_YLT_URMA_ENABLE", "1");
+  set_process_env("MC_YLT_URMA_DEVICE", "bonding_dev_0");
+  set_process_env("MC_YLT_URMA_EID_INDEX", "0");
+  set_process_env("MC_YLT_URMA_RECV_BUFFER_CNT", "64");
+  set_process_env("MC_YLT_URMA_SEND_BUFFER_CNT", "64");
+  set_process_env("MC_YLT_URMA_BUFFER_SIZE", std::to_string(4 * 1024));
+  set_process_env("MC_YLT_URMA_MAX_MEMORY_USAGE",
                   std::to_string(20 * 1024 * 1024));
-  set_process_env("URMA_RPC_TP_TYPE", "ctp");
+  set_process_env("MC_YLT_URMA_TP_TYPE", "ctp");
 }
 
 std::string_view echo(std::string_view data) { return data; }
@@ -104,8 +104,7 @@ void basic_example() {
     return;
   }
 
-  // Client and server keep default TCP config; URMA_RPC_* enables the URMA
-  // upgrade.
+  // With default TCP configs, MC_YLT_URMA_ENABLE=1 enables the URMA probe.
   ELOG_INFO << "set_option: server address=" << server.address()
             << " port=" << server.port();
   auto ec = syncAwait(client.connect(std::string{server.address()} + ":" +

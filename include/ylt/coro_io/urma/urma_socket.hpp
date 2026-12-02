@@ -259,7 +259,7 @@ struct urma_socket_shared_state_t
     // there.
     if (shared_jfc_ && event_mode) {
       ELOG_WARN << "URMA shared JFC is only supported in poll mode "
-                   "(URMA_RPC_EVENT_MODE=0); using a per-socket JFC";
+                   "(MC_YLT_URMA_EVENT_MODE=0); using a per-socket JFC";
       shared_jfc_ = false;
     }
     if (shared_jfc_) {
@@ -817,7 +817,7 @@ struct urma_socket_shared_state_t
     // completion latency drops while handlers/fds/timers are serviced later)
     // and then yield to the io_context once. The cost is one busy core per
     // reactor thread owning a socket: bound it with --rpc_thread_num on the
-    // server, or set URMA_RPC_POLL_SPIN=0 to get the timer cadence back.
+    // server, or set MC_YLT_URMA_POLL_SPIN=0 to get the timer cadence back.
     const std::size_t inline_rounds =
         poll_spin_ ? static_cast<std::size_t>(std::max<uint32_t>(io_rate_, 1u))
                    : 1;
@@ -832,7 +832,7 @@ struct urma_socket_shared_state_t
       }
       if (poll_spin_)
         continue;
-      // Timer cadence (URMA_RPC_POLL_SPIN=0): after an active burst, or when
+      // Timer cadence (MC_YLT_URMA_POLL_SPIN=0): after an active burst, or when
       // idle, hand the thread back to the reactor for poll_interval.
       if (completion_count == 0 || active_poll_budget_ == 0) {
         active_poll_budget_ = max_active_poll_budget_;
@@ -1379,9 +1379,9 @@ struct urma_socket_shared_state_t
     group_.reset();
   }
 
-  // Shared-JFC state (URMA_RPC_SHARED_JFC=1, poll mode only). group_ is reset
-  // last in release_resources(), after jetty_/jfr_, so the group's JFC is
-  // destroyed after the jetties that feed it.
+  // Shared-JFC state (MC_YLT_URMA_SHARED_JFC=1, poll mode only). group_ is
+  // reset last in release_resources(), after jetty_/jfr_, so the group's
+  // JFC is destroyed after the jetties that feed it.
   std::shared_ptr<urma_jfc_group> group_;
   std::atomic<int> group_sid_{-1};
   bool shared_jfc_ = false;
@@ -1447,7 +1447,7 @@ struct urma_socket_shared_state_t
   static constexpr std::size_t max_active_poll_budget_ = 64;
   // Poll rounds executed inline before yielding to the io_context in spin mode.
   static constexpr std::size_t kPollInlineBatch = 8;
-  // Configurable version of kPollInlineBatch (URMA_RPC_IO_RATE).
+  // Configurable version of kPollInlineBatch (MC_YLT_URMA_IO_RATE).
   uint32_t io_rate_ = kPollInlineBatch;
   // Upper bound on consecutive non-empty drain rounds per jfce event.
   static constexpr std::size_t kMaxDrainRounds = 64;
@@ -1512,7 +1512,8 @@ class urma_socket_t {
     // timer tick costs two timerfd_settime plus an epoll wake-up. This removes
     // the per-socket timerfd storm and cuts completion latency to one poll
     // round, at the cost of one busy core per reactor thread that owns a
-    // timer-mode socket. Set URMA_RPC_POLL_SPIN=0 to restore the timer cadence.
+    // timer-mode socket. Set MC_YLT_URMA_POLL_SPIN=0 to restore the timer
+    // cadence.
     bool poll_spin = true;
     // Spin mode only: share of the reactor loop's time spent polling the CQ,
     // in percent (1..99). Converted to poll rounds per io_context yield with

@@ -267,7 +267,8 @@ class urma_jfc_group : public std::enable_shared_from_this<urma_jfc_group> {
       ELOG_WARN << "URMA shared JFC: requested depth " << cq_size
                 << " exceeds device max_jfc_depth " << max_cq_depth
                 << "; clamped. Consider fewer sockets per io_context or "
-                   "smaller URMA_RPC_RECV/SEND_BUFFER_CNT";
+                   "smaller MC_YLT_URMA_RECV_BUFFER_CNT or "
+                   "MC_YLT_URMA_SEND_BUFFER_CNT";
       cq_size = max_cq_depth;
     }
     urma_jfc_cfg_t cfg{};
