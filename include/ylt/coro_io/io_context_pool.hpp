@@ -24,13 +24,17 @@
 #include <asio/steady_timer.hpp>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string_view>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -218,8 +222,18 @@ class io_context_pool {
 
 #ifdef __linux__
     std::vector<uint32_t> cpu_ids;
-    const bool apply_cpu_affinity =
-        cpu_affinity_ && get_available_cpus(cpu_ids);
+    bool apply_cpu_affinity = false;
+    if (const char *list = std::getenv("YLT_IO_CONTEXT_CPU_LIST");
+        list && *list) {
+      apply_cpu_affinity = parse_cpu_list(list, cpu_ids);
+      if (!apply_cpu_affinity) {
+        std::cerr << "YLT_IO_CONTEXT_CPU_LIST=\"" << list
+                  << "\" is invalid; using the configured affinity fallback.\n";
+      }
+    }
+    if (!apply_cpu_affinity && (cpu_affinity_ || env_affinity_enabled())) {
+      apply_cpu_affinity = get_available_cpus(cpu_ids);
+    }
 #endif
 
     std::vector<std::shared_ptr<std::thread>> threads;
@@ -315,6 +329,61 @@ class io_context_pool {
   using work_type = asio::executor_work_guard<asio::io_context::executor_type>;
 
 #ifdef __linux__
+  static bool env_affinity_enabled() {
+    const char *env = std::getenv("YLT_IO_CONTEXT_CPU_AFFINITY");
+    if (!env) {
+      return false;
+    }
+    const std::string_view value(env);
+    return value == "1" || value == "on" || value == "true" || value == "TRUE";
+  }
+
+  // Accept comma-separated CPU IDs and inclusive ranges, with spaces or tabs.
+  static bool parse_cpu_list(std::string_view text, std::vector<uint32_t> &ids) {
+    auto skip_space = [&text] {
+      while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) {
+        text.remove_prefix(1);
+      }
+    };
+    auto parse_id = [&text, &skip_space](uint32_t &id) {
+      skip_space();
+      const auto [end, ec] =
+          std::from_chars(text.data(), text.data() + text.size(), id);
+      if (ec != std::errc{} || id >= CPU_SETSIZE) {
+        return false;
+      }
+      text.remove_prefix(end - text.data());
+      skip_space();
+      return true;
+    };
+
+    std::vector<uint32_t> parsed;
+    for (;;) {
+      uint32_t first;
+      if (!parse_id(first)) {
+        return false;
+      }
+      uint32_t last = first;
+      if (!text.empty() && text.front() == '-') {
+        text.remove_prefix(1);
+        if (!parse_id(last) || last < first) {
+          return false;
+        }
+      }
+      for (uint32_t id = first; id <= last; ++id) {
+        parsed.push_back(id);
+      }
+      if (text.empty()) {
+        ids = std::move(parsed);
+        return true;
+      }
+      if (text.front() != ',') {
+        return false;
+      }
+      text.remove_prefix(1);
+    }
+  }
+
   static bool get_available_cpus(std::vector<uint32_t> &ids) {
     cpu_set_t set;
     CPU_ZERO(&set);

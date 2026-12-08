@@ -5,6 +5,14 @@
 #include <thread>
 #include <ylt/coro_io/io_context_pool.hpp>
 
+#ifdef __linux__
+#include <chrono>
+#include <cstdlib>
+#include <future>
+#include <optional>
+#include <vector>
+#endif
+
 using namespace async_simple::coro;
 
 TEST_CASE("test ExecutorWrapper user data functionality") {
@@ -184,3 +192,150 @@ TEST_CASE("test ExecutorWrapper user data functionality") {
     CHECK(*data_after_task == 100);
   }
 }
+
+#ifdef __linux__
+namespace {
+class scoped_env {
+ public:
+  explicit scoped_env(const char* name) : name_(name) {
+    if (const char* value = std::getenv(name_)) {
+      original_ = value;
+    }
+  }
+
+  ~scoped_env() {
+    if (original_) {
+      setenv(name_, original_->c_str(), 1);
+    }
+    else {
+      unsetenv(name_);
+    }
+  }
+
+  void set(const char* value) const {
+    REQUIRE((value ? setenv(name_, value, 1) : unsetenv(name_)) == 0);
+  }
+
+ private:
+  const char* name_;
+  std::optional<std::string> original_;
+};
+
+void check_worker_affinity(bool cpu_affinity, const std::vector<int>& expected) {
+  coro_io::io_context_pool pool(expected.size(), cpu_affinity);
+  auto executors = pool.get_all_executor();
+  std::vector<std::promise<cpu_set_t>> observations(executors.size());
+  std::vector<std::future<cpu_set_t>> results;
+  for (std::size_t i = 0; i < executors.size(); ++i) {
+    results.push_back(observations[i].get_future());
+    executors[i]->schedule([&observation = observations[i]] {
+      cpu_set_t mask;
+      CPU_ZERO(&mask);
+      auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+      // run() binds each worker after starting it.
+      while (sched_getaffinity(0, sizeof(mask), &mask) == 0 &&
+             CPU_COUNT(&mask) != 1 &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      observation.set_value(mask);
+    });
+  }
+
+  std::thread runner([&pool] { pool.run(); });
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  bool workers_finished = true;
+  for (auto& result : results) {
+    if (result.wait_until(deadline) != std::future_status::ready) {
+      workers_finished = false;
+      break;
+    }
+  }
+  pool.stop();
+  runner.join();
+
+  REQUIRE(workers_finished);
+  for (std::size_t i = 0; i < results.size(); ++i) {
+    CAPTURE(i);
+    const auto mask = results[i].get();
+    CHECK(CPU_COUNT(&mask) == 1);
+    CHECK(CPU_ISSET(expected[i], &mask));
+  }
+}
+}  // namespace
+
+TEST_CASE("io_context_pool CPU affinity environment") {
+  cpu_set_t inherited;
+  CPU_ZERO(&inherited);
+  REQUIRE(sched_getaffinity(0, sizeof(inherited), &inherited) == 0);
+  std::vector<int> allowed;
+  for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+    if (CPU_ISSET(cpu, &inherited)) {
+      allowed.push_back(cpu);
+    }
+  }
+  if (allowed.size() < 2) {
+    MESSAGE("Affinity test needs at least two allowed CPUs.");
+    return;
+  }
+
+  scoped_env list_env("YLT_IO_CONTEXT_CPU_LIST");
+  scoped_env affinity_env("YLT_IO_CONTEXT_CPU_AFFINITY");
+  const auto first = std::to_string(allowed[0]);
+  const auto second = std::to_string(allowed[1]);
+  auto check_list = [&](const char* list, bool affinity,
+                        const std::vector<int>& expected) {
+    CAPTURE(list == nullptr ? "(unset)" : list);
+    list_env.set(list);
+    check_worker_affinity(affinity, expected);
+  };
+
+  affinity_env.set("0");
+  check_list(second.c_str(), false, {allowed[1]});
+  check_list((second + "," + first).c_str(), false,
+             {allowed[1], allowed[0], allowed[1]});
+  check_list((" " + second + " - " + second + " ,\t" + first + " ").c_str(),
+             false, {allowed[1], allowed[0]});
+  for (std::size_t i = 1; i < allowed.size(); ++i) {
+    if (allowed[i] == allowed[i - 1] + 1) {
+      const auto range = std::to_string(allowed[i - 1]) + "-" +
+                         std::to_string(allowed[i]);
+      check_list(range.c_str(), false, {allowed[i - 1], allowed[i]});
+      check_list((range + "," + second).c_str(), false,
+                 {allowed[i - 1], allowed[i], allowed[1]});
+      break;
+    }
+  }
+
+  const std::vector<int> fallback{allowed[0], allowed[1]};
+  affinity_env.set(nullptr);
+  check_list(nullptr, true, fallback);
+  check_list("", true, fallback);
+
+  const auto limit = std::to_string(CPU_SETSIZE);
+  const std::vector<std::string> invalid{
+      " \t",
+      "," + second,
+      second + ",",
+      second + ",," + first,
+      second + " " + first,
+      second + "x",
+      "+" + second,
+      "-" + second,
+      second + "-",
+      second + "-" + first,
+      second + "," + limit,
+      second + "-" + limit,
+      second + ",9999999999999999999999999999999999"};
+  for (const auto& list : invalid) {
+    check_list(list.c_str(), true, fallback);
+  }
+
+  for (const char* enabled : {"1", "on", "true", "TRUE"}) {
+    CAPTURE(enabled);
+    affinity_env.set(enabled);
+    check_list(nullptr, false, fallback);
+  }
+  check_list(second.c_str(), true, {allowed[1]});
+}
+#endif
