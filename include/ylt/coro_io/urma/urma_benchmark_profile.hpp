@@ -84,6 +84,8 @@ enum class stage : uint8_t {
   urma_read_copy,
   urma_read_view,
   raw_client_write,
+  urma_recv_process,
+  urma_order_wait,
   count
 };
 
@@ -116,6 +118,8 @@ inline constexpr std::array<std::string_view,
         "urma.read_copy",
         "urma.read_view",
         "raw.client_write",
+        "urma.recv_process",
+        "urma.order_wait",
 };
 
 inline std::atomic<bool>& enabled_flag() {
@@ -126,6 +130,44 @@ inline std::atomic<bool>& enabled_flag() {
 inline std::atomic<uint32_t>& sample_rate_value() {
   static std::atomic<uint32_t> value{1};
   return value;
+}
+
+inline bool enabled() noexcept;
+
+struct ordering_statistics {
+  uint64_t out_of_order_wr = 0;
+  uint64_t max_buffered_wr = 0;
+};
+
+struct ordering_counters {
+  std::atomic<uint64_t> out_of_order_wr{0};
+  std::atomic<uint64_t> max_buffered_wr{0};
+};
+
+inline ordering_counters& ordering_totals() {
+  // Match the profiler registry lifetime so the printer can read at exit.
+  static auto* value = new ordering_counters();
+  return *value;
+}
+
+// Updated only for a mismatch or a newly buffered WR, while profiling is on.
+inline void record_out_of_order(std::size_t buffered_depth) {
+  if (!enabled())
+    return;
+  auto& counters = ordering_totals();
+  counters.out_of_order_wr.fetch_add(1, std::memory_order_relaxed);
+  auto maximum = counters.max_buffered_wr.load(std::memory_order_relaxed);
+  const auto depth = static_cast<uint64_t>(buffered_depth);
+  while (maximum < depth &&
+         !counters.max_buffered_wr.compare_exchange_weak(
+             maximum, depth, std::memory_order_relaxed)) {
+  }
+}
+
+inline ordering_statistics get_ordering_statistics() {
+  auto& counters = ordering_totals();
+  return {counters.out_of_order_wr.load(std::memory_order_relaxed),
+          counters.max_buffered_wr.load(std::memory_order_relaxed)};
 }
 
 inline void print(std::ostream& os);
@@ -281,6 +323,8 @@ inline void reset_merged() {
   for (auto& stage_buckets : dst)
     for (auto& bucket : stage_buckets) bucket.clear();
   merged_counters().fill(0);
+  ordering_totals().out_of_order_wr.store(0, std::memory_order_relaxed);
+  ordering_totals().max_buffered_wr.store(0, std::memory_order_relaxed);
 }
 
 inline thread_samples::~thread_samples() {
@@ -345,6 +389,14 @@ inline void record_since_with_size(stage stage_id, uint64_t begin_ns,
     record_with_size(stage_id, end_ns - begin_ns, payload_size);
 }
 
+inline void record_order_wait(uint64_t begin_ns, std::size_t payload_size) {
+  if (!begin_ns || !enabled())
+    return;
+  record_since_with_size(stage::urma_order_wait, begin_ns, payload_size);
+  // Publish rare reorder samples even if the connection becomes idle.
+  flush_local_samples();
+}
+
 inline void reserve_per_stage(std::size_t count) {
   if (!enabled())
     return;
@@ -381,7 +433,7 @@ inline void print(std::ostream& os) {
   // stats for one stage (merge all buckets)
   struct stats {
     std::size_t calls = 0, sampled = 0;
-    double avg = 0, p50 = 0, p90 = 0, p99 = 0, p999 = 0, max = 0;
+    double avg = 0, p50 = 0, p90 = 0, p95 = 0, p99 = 0, p999 = 0, max = 0;
   };
   auto compute = [&](std::size_t s) -> stats {
     stats st;
@@ -404,6 +456,7 @@ inline void print(std::ostream& os) {
     st.avg = static_cast<double>(sum) / all.size() / 1000.0;
     st.p50 = pct(0.50);
     st.p90 = pct(0.90);
+    st.p95 = pct(0.95);
     st.p99 = pct(0.99);
     st.p999 = pct(0.999);
     st.max = static_cast<double>(all.back()) / 1000.0;
@@ -427,6 +480,7 @@ inline void print(std::ostream& os) {
     st.avg = static_cast<double>(sum) / v.size() / 1000.0;
     st.p50 = pct(0.50);
     st.p90 = pct(0.90);
+    st.p95 = pct(0.95);
     st.p99 = pct(0.99);
     st.p999 = pct(0.999);
     st.max = static_cast<double>(v.back()) / 1000.0;
@@ -443,7 +497,8 @@ inline void print(std::ostream& os) {
     os << std::left << std::setw(28) << label << " n=" << std::right
        << std::setw(8) << st.sampled << " avg=" << std::setw(10) << st.avg
        << " p50=" << std::setw(10) << st.p50 << " p90=" << std::setw(10)
-       << st.p90 << " p99=" << std::setw(10) << st.p99
+       << st.p90 << " p95=" << std::setw(10) << st.p95
+       << " p99=" << std::setw(10) << st.p99
        << " p999=" << std::setw(10) << st.p999 << " max=" << std::setw(10)
        << st.max << "\n";
   };
@@ -455,8 +510,8 @@ inline void print(std::ostream& os) {
       os << (last ? "└─ " : "├─ ");
     os << std::left << std::setw(28) << label << " n=" << std::right
        << std::setw(8) << st.sampled << " avg=" << std::setw(10) << st.avg
-       << " p50=" << std::setw(10) << st.p50 << " p99=" << std::setw(10)
-       << st.p99 << " max=" << std::setw(10) << st.max << "\n";
+       << " p50=" << std::setw(10) << st.p50 << " p95=" << std::setw(10)
+       << st.p95 << " p99=" << std::setw(10) << st.p99 << " max=" << std::setw(10) << st.max << "\n";
   };
   auto has = [&](std::size_t s) {
     return total_counters[s] > 0;
@@ -476,10 +531,20 @@ inline void print(std::ostream& os) {
       os << "  [" << bucket_names[b] << "]"
          << " n=" << std::right << std::setw(8) << bst.sampled
          << " avg=" << std::setw(10) << bst.avg << " p50=" << std::setw(10)
-         << bst.p50 << " p99=" << std::setw(10) << bst.p99
+         << bst.p50 << " p95=" << std::setw(10) << bst.p95
+         << " p99=" << std::setw(10) << bst.p99
          << " max=" << std::setw(10) << bst.max << "\n";
     }
   };
+
+  os << "\n[urma-ordering]\n";
+  const auto ordering = get_ordering_statistics();
+  os << "out_of_order_wr=" << ordering.out_of_order_wr
+     << " max_buffered_wr=" << ordering.max_buffered_wr << "\n";
+  if (has(static_cast<std::size_t>(stage::urma_recv_process)))
+    node(0, false, "urma.recv_process", st(stage::urma_recv_process));
+  if (has(static_cast<std::size_t>(stage::urma_order_wait)))
+    node(0, true, "urma.order_wait", st(stage::urma_order_wait));
 
   // ── Benchmark ──
   if (has(static_cast<std::size_t>(stage::benchmark_rpc_call))) {

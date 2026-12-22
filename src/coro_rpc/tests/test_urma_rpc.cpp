@@ -17,6 +17,8 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <sstream>
+#include <thread>
 #include <variant>
 #include <vector>
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
@@ -65,6 +67,47 @@ class scoped_env_var {
 #include <ylt/coro_io/urma/urma_async_event.hpp>
 #include <ylt/coro_io/urma/urma_jfc_group.hpp>
 #include <ylt/coro_io/urma/urma_rpc_env.hpp>
+
+
+TEST_CASE("urma rpc ordering env defaults and explicit options") {
+  scoped_env_var mode("MC_YLT_URMA_ORDER_MODE", "");
+  scoped_env_var window("MC_YLT_URMA_ORDER_WINDOW", "");
+  scoped_env_var timeout("MC_YLT_URMA_ORDER_TIMEOUT_MS", "");
+  auto config = coro_io::detail::make_urma_rpc_config_from_env();
+  CHECK(config.order_mode == 0);
+  CHECK(config.order_window == 64);
+  CHECK(config.order_timeout_ms == 1000);
+  for (const char* value : {"0", "1", "2"}) {
+    scoped_env_var selected("MC_YLT_URMA_ORDER_MODE", value);
+    scoped_env_var selected_window("MC_YLT_URMA_ORDER_WINDOW", "16");
+    scoped_env_var selected_timeout("MC_YLT_URMA_ORDER_TIMEOUT_MS", "20");
+    config = coro_io::detail::make_urma_rpc_config_from_env();
+    CHECK(config.order_mode == static_cast<uint32_t>(*value - '0'));
+    CHECK(config.order_window == 16);
+    CHECK(config.order_timeout_ms == 20);
+  }
+}
+
+TEST_CASE("urma rpc ordering env rejects invalid values") {
+  scoped_env_var mode("MC_YLT_URMA_ORDER_MODE", "2");
+  scoped_env_var window("MC_YLT_URMA_ORDER_WINDOW", "64");
+  scoped_env_var timeout("MC_YLT_URMA_ORDER_TIMEOUT_MS", "1000");
+  for (const char* value : {"-1", "3", "abc", "2x", "4294967296"}) {
+    scoped_env_var invalid("MC_YLT_URMA_ORDER_MODE", value);
+    CHECK_THROWS_AS(coro_io::detail::make_urma_rpc_config_from_env(),
+                    std::invalid_argument);
+  }
+  for (const char* value : {"0", "1048576", "-1", "abc"}) {
+    scoped_env_var invalid("MC_YLT_URMA_ORDER_WINDOW", value);
+    CHECK_THROWS_AS(coro_io::detail::make_urma_rpc_config_from_env(),
+                    std::invalid_argument);
+  }
+  {
+    scoped_env_var invalid("MC_YLT_URMA_ORDER_TIMEOUT_MS", "0");
+    CHECK_THROWS_AS(coro_io::detail::make_urma_rpc_config_from_env(),
+                    std::invalid_argument);
+  }
+}
 
 TEST_CASE("urma rpc env enable parsing") {
   {
@@ -891,4 +934,892 @@ TEST_CASE("urma rpc env tests compile without urma support") {
   CHECK(std::holds_alternative<coro_rpc::coro_rpc_client::tcp_config>(
       client.get_config().socket_config));
 }
+#endif
+
+// Dedicated Mock builds override SDK entry points for Socket integration tests.
+#if defined(YLT_ENABLE_URMA) && defined(YLT_URMA_ORDERING_MOCK)
+#if defined(YLT_URMA_MOCK_EXPECT_PERF) && !defined(YLT_RPC_PERF_ENABLED)
+#error "The performance Mock target requires YLT_RPC_PERF_ENABLED"
+#endif
+#include <deque>
+
+namespace mock_sdk {
+struct posted { uint64_t ctx; char* data; uint32_t length; };
+std::deque<posted> recvs;
+std::vector<uint64_t> sent;
+std::vector<int> sent_opcodes;
+std::vector<std::string> accepted_payloads;
+std::size_t reject_send_number = 0;
+int send_result = 0;
+int recv_result = 0;
+int poll_result = 0;
+bool flush_on_poll = false;
+urma_status_t rearm_result = URMA_SUCCESS;
+}
+
+extern "C" urma_target_seg_t* urma_register_seg(urma_context_t*, urma_seg_cfg_t* cfg) {
+  auto* seg = new urma_target_seg_t{};
+  seg->seg.ubva.va = reinterpret_cast<uint64_t>(cfg->va);
+  seg->seg.len = cfg->len;
+  return seg;
+}
+extern "C" urma_status_t urma_unregister_seg(urma_target_seg_t* seg) {
+  delete seg;
+  return URMA_SUCCESS;
+}
+extern "C" urma_status_t urma_post_jfr_wr(urma_jfr_t*, urma_jfr_wr_t* wr,
+                                          urma_jfr_wr_t** bad) {
+  if (mock_sdk::recv_result) {
+    *bad = mock_sdk::recv_result == 1 ? wr : nullptr;
+    return URMA_EAGAIN;
+  }
+  mock_sdk::recvs.push_back({wr->user_ctx,
+      reinterpret_cast<char*>(wr->src.sge[0].addr), wr->src.sge[0].len});
+  return URMA_SUCCESS;
+}
+extern "C" urma_status_t urma_post_jetty_send_wr(urma_jetty_t*, urma_jfs_wr_t* wr,
+                                                 urma_jfs_wr_t** bad) {
+  mock_sdk::sent.push_back(wr->send.imm_data);
+  mock_sdk::sent_opcodes.push_back(static_cast<int>(wr->opcode));
+  if (mock_sdk::reject_send_number == mock_sdk::sent.size()) {
+    *bad = wr;
+    return URMA_EAGAIN;
+  }
+  if (mock_sdk::send_result) {
+    *bad = mock_sdk::send_result == 1 ? wr : nullptr;
+    return URMA_EAGAIN;
+  }
+  if (wr->send.src.num_sge != 0) {
+    const auto& sge = wr->send.src.sge[0];
+    mock_sdk::accepted_payloads.emplace_back(
+        reinterpret_cast<const char*>(sge.addr), sge.len);
+  }
+  return URMA_SUCCESS;
+}
+extern "C" urma_status_t urma_delete_jfr(urma_jfr_t* obj) {
+  delete obj;
+  return URMA_SUCCESS;
+}
+extern "C" urma_status_t urma_delete_jetty(urma_jetty_t* obj) {
+  delete obj;
+  return URMA_SUCCESS;
+}
+extern "C" urma_status_t urma_unimport_jetty(urma_target_jetty_t* obj) {
+  delete obj;
+  return URMA_SUCCESS;
+}
+
+namespace {
+using state_type = coro_io::detail::urma_socket_shared_state_t;
+struct fixture {
+  asio::io_context io;
+  coro_io::ExecutorWrapper<> executor{io.get_executor()};
+  std::shared_ptr<coro_io::urma_buffer_pool_t> pool;
+  std::shared_ptr<state_type> state;
+
+  fixture(uint32_t mode = 2, uint32_t timeout_ms = 10, std::size_t buffers = 32) {
+    mock_sdk::recvs.clear();
+    mock_sdk::sent.clear();
+    mock_sdk::sent_opcodes.clear();
+    mock_sdk::accepted_payloads.clear();
+    mock_sdk::reject_send_number = 0;
+    mock_sdk::recv_result = mock_sdk::send_result = 0;
+    mock_sdk::poll_result = 0;
+    mock_sdk::flush_on_poll = false;
+    mock_sdk::rearm_result = URMA_SUCCESS;
+    pool = std::make_shared<coro_io::urma_buffer_pool_t>(nullptr, 4096, buffers);
+    REQUIRE(pool->is_valid());
+    state = std::make_shared<state_type>(
+        std::make_shared<coro_io::urma_device_wrapper_t>(), &executor, 4, 4, 16);
+    state->buffer_pool_ = pool;
+    state->configure_ordering(mode, 8, std::chrono::milliseconds(timeout_ms));
+    state->jfr_.reset(new urma_jfr_t{});
+    state->jetty_.reset(new urma_jetty_t{});
+    state->remote_jetty_.reset(new urma_target_jetty_t{});
+    REQUIRE_FALSE(state->fill_recv_queue());
+  }
+  ~fixture() {
+    if (state) {
+      state->close();
+      state->finish_drain(true);
+      state.reset();
+    }
+    io.restart();
+    io.poll();
+    CHECK(pool->outstanding_buffer_count() == 0);
+  }
+
+  void complete(std::size_t index, uint32_t sequence, std::string_view payload) {
+    REQUIRE(index < mock_sdk::recvs.size());
+    const auto item = mock_sdk::recvs[index];
+    mock_sdk::recvs.erase(mock_sdk::recvs.begin() + index);
+    std::memcpy(item.data, payload.data(), payload.size());
+    urma_cr_t cr{};
+    cr.status = URMA_CR_SUCCESS;
+    cr.opcode = URMA_CR_OPC_SEND_WITH_IMM;
+    cr.flag.bs.s_r = 1;
+    cr.user_ctx = item.ctx;
+    cr.imm_data = sequence;
+    cr.completion_len = static_cast<uint32_t>(payload.size());
+    state->on_recv_completion(cr);
+  }
+
+  std::string receive() {
+    std::string value;
+    bool called = false;
+    state->async_receive([&](auto result) {
+      called = true;
+      REQUIRE_FALSE(result.first);
+      value.assign(static_cast<char*>(state->recv_buffer_.addr), result.second);
+      pool->return_buffer(state->recv_buffer_);
+    });
+    REQUIRE(called);
+    return value;
+  }
+};
+}
+
+
+namespace coro_io {
+struct urma_handshake_test {
+  static auto write(urma_socket_t& socket, uint32_t mode,
+                    const std::vector<uint8_t>& context) {
+    socket.conf_.order_mode = mode;
+    return socket.write_handshake_frame(context);
+  }
+
+  static auto read(urma_socket_t& socket, uint32_t mode,
+                   urma_socket_t::urma_socket_info& info,
+                   std::vector<uint8_t>& context, std::string_view magic) {
+    socket.conf_.order_mode = mode;
+    return socket.read_handshake(info, context, magic);
+  }
+};
+}  // namespace coro_io
+
+namespace {
+void check_handshake(uint32_t sender, uint32_t receiver, bool dispatched,
+                     bool bad_width = false, size_t truncate = 0) {
+  using tcp = asio::ip::tcp;
+  using handshake = coro_io::urma_handshake_test;
+  using socket_type = coro_io::urma_socket_t;
+  fixture f(receiver);
+  socket_type socket(&f.executor, f.state, 4096, 4);
+  tcp::acceptor listener(f.io, {asio::ip::address_v4::loopback(), 0});
+  tcp::socket peer(f.io);
+  peer.connect(listener.local_endpoint());
+  listener.accept(f.state->socket_);
+  auto run = [&](auto task) {
+    std::optional<std::error_code> result;
+    f.io.restart();
+    std::move(task).start([&](auto&& value) { result = value.value(); });
+    f.io.run();
+    REQUIRE(result.has_value());
+    return *result;
+  };
+
+  const std::vector<uint8_t> context(sizeof(urma_seg_t) + 7, 0xa5);
+  REQUIRE_FALSE(run(handshake::write(socket, sender, context)));
+  f.state->socket_.shutdown(tcp::socket::shutdown_send);
+  std::vector<char> frame(1024 + context.size());
+  std::error_code ec;
+  auto size = asio::read(peer, asio::buffer(frame), ec);
+  REQUIRE(ec == asio::error::eof);
+  frame.resize(size);
+  const auto header = struct_pack::get_needed_size(
+      socket_type::urma_socket_info{}).size();
+  REQUIRE(size == (sender ? 4 : 2) + header + context.size());
+  CHECK(frame[0] == socket_type::urma_md5_first_header);
+  CHECK(frame[1] == (sender ? 3 : 2));
+  if (sender) {
+    CHECK(static_cast<uint32_t>(frame[2]) == sender);
+    CHECK(frame[3] == 21);
+    if (bad_width)
+      frame[3] = 20;
+  }
+  REQUIRE(truncate < size);
+  frame.resize(size - truncate);
+  const size_t skip = dispatched ? 1 : 0;
+  asio::write(peer, asio::buffer(frame.data() + skip, frame.size() - skip));
+  peer.shutdown(tcp::socket::shutdown_send);
+  socket_type::urma_socket_info info{};
+  std::vector<uint8_t> received;
+  auto error = run(handshake::read(socket, receiver, info, received,
+                                   {frame.data(), skip}));
+  if (truncate) {
+    CHECK(error == asio::error::eof);
+  }
+  else if (bad_width || sender != receiver) {
+    CHECK(error == std::errc::protocol_error);
+  }
+  else {
+    REQUIRE_FALSE(error);
+    CHECK(info.buffer_size == 4096);
+    CHECK(info.seg_ctx_size == context.size());
+    CHECK(received == context);
+  }
+}
+}  // namespace
+
+TEST_CASE("socket mock handshake checks wire versions and RPC dispatch") {
+  for (uint32_t sender = 0; sender <= 2; ++sender) {
+    for (uint32_t receiver = 0; receiver <= 2; ++receiver) {
+      CAPTURE(sender);
+      CAPTURE(receiver);
+      check_handshake(sender, receiver, false);
+      check_handshake(sender, receiver, true);
+    }
+  }
+}
+
+TEST_CASE("socket mock handshake rejects invalid width and truncated frames") {
+  check_handshake(2, 2, true, true);
+  check_handshake(1, 1, false, false, 1);
+  check_handshake(0, 0, true, false, sizeof(urma_seg_t) + 8);
+}
+
+namespace profile = coro_io::urma_benchmark_profile;
+
+struct scoped_profile {
+  bool previous_enabled = profile::enabled();
+  uint32_t previous_rate = profile::sample_rate_value().load();
+
+  explicit scoped_profile(bool enabled, uint32_t rate = 1) {
+    profile::configure(false, 1);
+    profile::flush_local_samples();
+    profile::reset_merged();
+    profile::configure(enabled, rate);
+  }
+  ~scoped_profile() {
+    profile::configure(false, 1);
+    profile::flush_local_samples();
+    profile::reset_merged();
+    profile::configure(previous_enabled, previous_rate);
+  }
+};
+
+TEST_CASE("socket mock maps actual buffers before message ordering") {
+  fixture f;
+  // Complete a locally later posted buffer first and retain its payload.
+  f.complete(2, 1, "tail");
+  CHECK(f.state->recv_order_->buffered() == 1);
+  f.complete(0, 0, "head");
+  CHECK(f.receive() == "head");
+  CHECK(f.receive() == "tail");
+  CHECK_FALSE(f.state->has_close_);
+  CHECK(f.state->posted_recv_count() == 4);
+}
+
+TEST_CASE("socket mock zero length close follows preceding data") {
+  fixture f;
+  f.complete(2, 2, "");
+  f.complete(0, 1, "B");
+  CHECK_FALSE(f.state->has_close_);
+  f.complete(0, 0, "A");
+  CHECK(f.state->has_close_);
+  CHECK(f.receive() == "A");
+  CHECK(f.receive() == "B");
+}
+
+TEST_CASE("socket mock independent timer fires without additional CQE") {
+  fixture f(2, 1);
+  bool failed = false;
+  f.state->async_receive([&](auto result) {
+    CHECK(result.first == std::errc::timed_out);
+    failed = true;
+  });
+  f.complete(0, 1, "held");
+  f.io.run_for(std::chrono::milliseconds(20));
+  CHECK(failed);
+  CHECK(f.state->has_close_);
+  CHECK(f.state->recv_order_->buffered() == 0);
+}
+
+TEST_CASE("socket mock check mode rejects disorder") {
+  fixture f(1);
+  f.complete(0, 1, "tail");
+  CHECK(f.state->has_close_);
+}
+
+TEST_CASE("socket mock duplicate local completion cannot consume another buffer") {
+  fixture f;
+  auto item = mock_sdk::recvs.front();
+  f.complete(0, 0, "A");
+  CHECK(f.receive() == "A");
+  urma_cr_t cr{};
+  cr.status = URMA_CR_SUCCESS;
+  cr.opcode = URMA_CR_OPC_SEND_WITH_IMM;
+  cr.flag.bs.s_r = 1;
+  cr.user_ctx = item.ctx;
+  cr.imm_data = 1;
+  cr.completion_len = 1;
+  f.state->on_recv_completion(cr);
+  CHECK(f.state->has_close_);
+  CHECK(f.state->posted_recv_count() == 4);
+}
+
+TEST_CASE("socket mock sender closes on rejection without consuming sequence") {
+  fixture f;
+  bool rejected = false;
+  mock_sdk::send_result = 1;
+  f.state->post_send(f.pool->get_buffer(), 1, [&](auto result) {
+    rejected = bool(result.first);
+  });
+  CHECK(rejected);
+  CHECK(f.state->wire_send_order_.current() == 0);
+  CHECK(f.state->has_close_);
+  mock_sdk::send_result = 0;
+  int blocked = 0;
+  for (int i = 0; i < 2; ++i) {
+    f.state->post_send(f.pool->get_buffer(), 1, [&](auto result) {
+      CHECK(result.first == std::errc::not_connected);
+      ++blocked;
+    });
+  }
+  CHECK(blocked == 2);
+  CHECK(mock_sdk::sent == std::vector<uint64_t>{0});
+  CHECK(f.state->in_flight_sends() == 0);
+  CHECK(f.state->wire_send_order_.current() == 0);
+}
+
+TEST_CASE("socket mock unknown send acceptance quarantines until drain") {
+  fixture f;
+  mock_sdk::send_result = 2;
+  bool failed = false;
+  f.state->post_send(f.pool->get_buffer(), 1, [&](auto result) {
+    failed = bool(result.first);
+  });
+  CHECK(failed);
+  CHECK(f.state->has_close_);
+  CHECK(f.state->wire_send_order_.failed());
+  CHECK(f.state->quarantined_.size() == 1);
+}
+
+TEST_CASE("socket mock unknown receive acceptance keeps posted buffers until drain") {
+  fixture f;
+  mock_sdk::recv_result = 2;
+  f.complete(0, 0, "A");
+  CHECK(f.state->has_close_);
+  CHECK(f.state->posted_recv_count() == 4);
+}
+
+TEST_CASE("socket mock buffer exhaustion fails connection without skipping gap") {
+  fixture f(2, 10, 4);
+  f.complete(0, 1, "held");
+  CHECK(f.state->has_close_);
+}
+
+extern "C" urma_jfc_t* urma_create_jfc(urma_context_t*, urma_jfc_cfg_t*) {
+  return new urma_jfc_t{};
+}
+extern "C" urma_status_t urma_delete_jfc(urma_jfc_t* obj) {
+  delete obj;
+  return URMA_SUCCESS;
+}
+
+TEST_CASE("socket mock error callback cannot reenter sending before close") {
+  fixture f;
+  mock_sdk::send_result = 2;
+  bool reentered = false;
+  f.state->post_send(f.pool->get_buffer(), 1, [&](auto result) {
+    CHECK(result.first);
+    CHECK(f.state->has_close_);
+    f.state->post_send(f.pool->get_buffer(), 1, [&](auto nested) {
+      CHECK(nested.first == std::errc::not_connected);
+      reentered = true;
+    });
+  });
+  CHECK(reentered);
+  CHECK(mock_sdk::sent.size() == 1);
+}
+
+TEST_CASE("socket mock resolved gap cancels independent timer") {
+  fixture f(2, 1);
+  f.complete(1, 1, "B");
+  f.complete(0, 0, "A");
+  CHECK(f.receive() == "A");
+  CHECK(f.receive() == "B");
+  f.io.run_for(std::chrono::milliseconds(5));
+  CHECK_FALSE(f.state->has_close_);
+}
+
+TEST_CASE("socket mock shared JFC interleaves isolated receive streams") {
+  fixture f;
+  urma_context_t context{};
+  coro_io::detail::urma_jfc_group::options opts{};
+  opts.cq_size = 64;
+  auto group = coro_io::detail::urma_jfc_group::get(&f.executor, &context, opts);
+  REQUIRE(group);
+  f.state->group_ = group;
+  f.state->group_sid_ = group->attach(f.state, 8);
+  REQUIRE(f.state->group_sid_ == 0);
+  auto second = std::make_shared<state_type>(
+      std::make_shared<coro_io::urma_device_wrapper_t>(), &f.executor, 4, 4, 16);
+  second->buffer_pool_ = f.pool;
+  second->configure_ordering(2, 8, std::chrono::milliseconds(10));
+  second->jfr_.reset(new urma_jfr_t{});
+  second->jetty_.reset(new urma_jetty_t{});
+  second->group_ = group;
+  second->group_sid_ = group->attach(second, 8);
+  REQUIRE(second->group_sid_ == 1);
+  REQUIRE_FALSE(second->fill_recv_queue());
+
+  coro_io::detail::jfc_group_registry registry(64);
+  REQUIRE(registry.attach(f.state, 8) == 0);
+  REQUIRE(registry.attach(second, 8) == 1);
+  const auto dispatch = [&](std::size_t index, uint32_t sn, const char* data) {
+    auto posted = mock_sdk::recvs[index];
+    std::memcpy(posted.data, data, 1);
+    urma_cr_t cr{};
+    cr.status = URMA_CR_SUCCESS;
+    cr.opcode = URMA_CR_OPC_SEND_WITH_IMM;
+    cr.flag.bs.s_r = 1;
+    cr.user_ctx = posted.ctx;
+    cr.completion_len = 1;
+    cr.imm_data = sn;
+    CHECK(registry.dispatch(cr));
+  };
+  dispatch(2, 1, "B");
+  dispatch(6, 0, "X");
+  dispatch(0, 0, "A");
+  dispatch(4, 1, "Y");
+  CHECK(f.receive() == "A");
+  CHECK(f.receive() == "B");
+  std::string second_data;
+  for (int i = 0; i < 2; ++i) {
+    second->async_receive([&](auto result) {
+      CHECK_FALSE(result.first);
+      second_data.append(static_cast<char*>(second->recv_buffer_.addr),
+                         result.second);
+      f.pool->return_buffer(second->recv_buffer_);
+    });
+  }
+  CHECK(second_data == "XY");
+  CHECK_FALSE(f.state->has_close_);
+  CHECK_FALSE(second->has_close_);
+  second->close();
+  second->finish_drain(true);
+  second.reset();
+  group->stop();
+}
+
+TEST_CASE("socket mock shared send completion ring preserves wire sequence") {
+  fixture f;
+  urma_context_t context{};
+  coro_io::detail::urma_jfc_group::options opts{};
+  opts.cq_size = 64;
+  auto group = coro_io::detail::urma_jfc_group::get(&f.executor, &context, opts);
+  REQUIRE(group);
+  f.state->group_ = group;
+  f.state->group_sid_ = group->attach(f.state, 8);
+  f.state->send_slots_ =
+      std::make_unique<coro_io::detail::seq_slot_ring<state_type::pending_send>>(8);
+  int completed = 0;
+  f.state->post_send(f.pool->get_buffer(), 1, [&](auto result) {
+    CHECK_FALSE(result.first);
+    ++completed;
+  });
+  f.state->post_send(f.pool->get_buffer(), 1, [&](auto result) {
+    CHECK_FALSE(result.first);
+    ++completed;
+  });
+  CHECK(mock_sdk::sent == std::vector<uint64_t>{0, 1});
+  CHECK(f.state->send_slots_->in_flight() == 2);
+  for (uint32_t seq : {2u, 1u}) {
+    urma_cr_t cr{};
+    cr.status = URMA_CR_SUCCESS;
+    cr.user_ctx = coro_io::detail::encode_ctx(
+        coro_io::detail::urma_ctx_op::send, f.state->group_sid_, seq);
+    f.state->on_send_completion(cr);
+  }
+  CHECK(completed == 2);
+  CHECK(f.state->send_slots_->in_flight() == 0);
+  CHECK(f.state->wire_send_order_.current() == 2);
+  mock_sdk::send_result = 2;
+  bool failed = false;
+  f.state->post_send(f.pool->get_buffer(), 1, [&](auto result) {
+    failed = bool(result.first);
+  });
+  CHECK(failed);
+  CHECK(f.state->has_close_);
+  CHECK(f.state->send_slots_->in_flight() == 0);
+  CHECK(f.state->quarantined_.size() == 1);
+  group->stop();
+}
+
+
+
+TEST_CASE("socket mock async_write stops after a rejected middle WR") {
+  for (uint32_t mode : {1u, 2u}) {
+    fixture f(mode);
+    mock_sdk::reject_send_number = 2;
+    coro_io::urma_socket_t socket(&f.executor, f.state, 4, 3);
+    std::string payload = "AAAABBBBCCCC";
+    std::optional<std::pair<std::error_code, std::size_t>> result;
+    auto buffer = asio::buffer(payload);
+    auto write = coro_io::async_write(socket, buffer);
+    std::move(write).via(&f.executor).start([&](auto completed) {
+      REQUIRE_FALSE(completed.hasError());
+      result = completed.value();
+    });
+    f.io.run_for(std::chrono::milliseconds(20));
+    REQUIRE(result);
+    CHECK(result->first);
+    CHECK(f.state->has_close_);
+    CHECK(f.state->wire_send_order_.current() == 1);
+    CHECK(mock_sdk::sent == std::vector<uint64_t>{0, 1});
+    CHECK(mock_sdk::accepted_payloads == std::vector<std::string>{"AAAA"});
+    CHECK(f.state->quarantined_.size() == 1);
+  }
+}
+
+TEST_CASE("socket mock error CQE closes before invoking send callback") {
+  for (bool shared : {false, true}) {
+    fixture f;
+    urma_context_t context{};
+    std::shared_ptr<coro_io::detail::urma_jfc_group> group;
+    if (shared) {
+      coro_io::detail::urma_jfc_group::options opts{};
+      opts.cq_size = 64;
+      group = coro_io::detail::urma_jfc_group::get(&f.executor, &context, opts);
+      REQUIRE(group);
+      f.state->group_ = group;
+      f.state->group_sid_ = group->attach(f.state, 8);
+      f.state->send_slots_ = std::make_unique<
+          coro_io::detail::seq_slot_ring<state_type::pending_send>>(8);
+    }
+    bool reentered = false;
+    f.state->post_send(f.pool->get_buffer(), 1, [&](auto result) {
+      CHECK(result.first);
+      CHECK(f.state->has_close_);
+      f.state->post_send(f.pool->get_buffer(), 1, [&](auto nested) {
+        CHECK(nested.first == std::errc::not_connected);
+        reentered = true;
+      });
+    });
+    urma_cr_t cr{};
+    cr.status = URMA_CR_WR_FLUSH_ERR;
+    cr.user_ctx = shared ? coro_io::detail::encode_ctx(
+                              coro_io::detail::urma_ctx_op::send,
+                              f.state->group_sid_, 1)
+                        : 1;
+    f.state->on_send_completion(cr);
+    CHECK(reentered);
+    CHECK(mock_sdk::sent.size() == 1);
+    CHECK(f.state->in_flight_sends() == 0);
+    if (group)
+      group->stop();
+  }
+}
+
+TEST_CASE("socket mock shared rejection settles other WRs before callbacks") {
+  fixture f;
+  urma_context_t context{};
+  coro_io::detail::urma_jfc_group::options opts{};
+  opts.cq_size = 64;
+  auto group = coro_io::detail::urma_jfc_group::get(&f.executor, &context, opts);
+  REQUIRE(group);
+  f.state->group_ = group;
+  f.state->group_sid_ = group->attach(f.state, 8);
+  f.state->send_slots_ = std::make_unique<
+      coro_io::detail::seq_slot_ring<state_type::pending_send>>(8);
+  int failed = 0;
+  const auto callback = [&](auto result) {
+    CHECK(result.first);
+    CHECK(f.state->has_close_);
+    ++failed;
+  };
+  f.state->post_send(f.pool->get_buffer(), 1, callback);
+  mock_sdk::send_result = 1;
+  f.state->post_send(f.pool->get_buffer(), 1, callback);
+  CHECK(failed == 2);
+  CHECK(f.state->wire_send_order_.current() == 1);
+  CHECK(f.state->send_slots_->in_flight() == 0);
+  CHECK(f.state->quarantined_.size() == 1);
+  CHECK(f.pool->outstanding_buffer_count() == 5);
+  group->stop();
+}
+
+
+TEST_CASE("socket mock shared reservation failure closes before advancing stream") {
+  fixture f;
+  urma_context_t context{};
+  coro_io::detail::urma_jfc_group::options opts{};
+  opts.cq_size = 64;
+  auto group = coro_io::detail::urma_jfc_group::get(&f.executor, &context, opts);
+  REQUIRE(group);
+  f.state->group_ = group;
+  f.state->group_sid_ = group->attach(f.state, 8);
+  f.state->send_slots_ = std::make_unique<
+      coro_io::detail::seq_slot_ring<state_type::pending_send>>(1);
+  int failed = 0;
+  const auto callback = [&](auto result) {
+    CHECK(result.first);
+    CHECK(f.state->has_close_);
+    ++failed;
+  };
+  f.state->post_send(f.pool->get_buffer(), 1, callback);
+  f.state->post_send(f.pool->get_buffer(), 1, callback);
+  CHECK(failed == 2);
+  CHECK(mock_sdk::sent == std::vector<uint64_t>{0});
+  CHECK(f.state->wire_send_order_.current() == 1);
+  CHECK(f.state->quarantined_.size() == 1);
+  group->stop();
+}
+
+TEST_CASE("socket mock closing survives an error callback releasing its owner") {
+  fixture f;
+  std::weak_ptr<state_type> weak = f.state;
+  auto owner = std::move(f.state);
+  owner->post_send(f.pool->get_buffer(), 1, [&](auto result) {
+    CHECK(result.first);
+    owner.reset();
+  });
+  mock_sdk::send_result = 1;
+  bool rejected = false;
+  owner->post_send(f.pool->get_buffer(), 1, [&](auto result) {
+    rejected = bool(result.first);
+  });
+  f.state = weak.lock();
+  REQUIRE(f.state);
+  CHECK(f.state->has_close_);
+  CHECK(rejected);
+  CHECK_FALSE(owner);
+}
+
+TEST_CASE("socket mock TCP failure closes before waking receiver") {
+  fixture f;
+  f.state->handshake_done_ =
+      std::chrono::steady_clock::now() - std::chrono::seconds(3);
+  bool blocked = false;
+  f.state->async_receive([&](auto result) {
+    CHECK(result.first == std::errc::connection_reset);
+    CHECK(f.state->has_close_);
+    f.state->post_send(f.pool->get_buffer(), 1, [&](auto nested) {
+      CHECK(nested.first == std::errc::not_connected);
+      blocked = true;
+    });
+  });
+  f.state->on_tcp_liveness(
+      std::make_error_code(std::errc::connection_reset), 0);
+  CHECK(blocked);
+  CHECK(mock_sdk::sent.empty());
+}
+
+
+TEST_CASE("socket mock group and poll failures close before callbacks") {
+  for (int source : {0, 1, 2}) {
+    fixture f;
+    bool blocked = false;
+    f.state->async_receive([&](auto result) {
+      CHECK(result.first);
+      CHECK(f.state->has_close_);
+      f.state->post_send(f.pool->get_buffer(), 1, [&](auto nested) {
+        CHECK(nested.first == std::errc::not_connected);
+        blocked = true;
+      });
+    });
+    if (source == 0) {
+      f.state->on_group_error(std::make_error_code(std::errc::io_error));
+    }
+    else if (source == 1) {
+      mock_sdk::poll_result = -1;
+      f.state->poll_once();
+    }
+    else {
+      mock_sdk::poll_result = -1;
+      mock_sdk::rearm_result = URMA_EAGAIN;
+      bool done = false;
+      f.state->event_loop().via(&f.executor).start([&](auto completed) {
+        CHECK_FALSE(completed.hasError());
+        done = true;
+      });
+      f.io.run_for(std::chrono::milliseconds(5));
+      CHECK(done);
+    }
+    CHECK(blocked);
+    CHECK(mock_sdk::sent.empty());
+  }
+}
+
+TEST_CASE("socket mock rejected receive refill releases only rejected buffer") {
+  fixture f;
+  mock_sdk::recv_result = 1;
+  f.complete(0, 1, "held");
+  CHECK(f.state->has_close_);
+  CHECK(f.state->posted_recv_count() == 3);
+  CHECK(f.pool->outstanding_buffer_count() == 3);
+}
+
+TEST_CASE("socket mock disabled ordering keeps original send and receive path") {
+  fixture f(0);
+  f.complete(0, 0, "plain");
+  CHECK(f.receive() == "plain");
+  CHECK_FALSE(f.state->recv_order_);
+  CHECK_FALSE(f.state->ordered_recv_slots_);
+  f.state->post_send(f.pool->get_buffer(), 1, [](auto) {});
+  CHECK(mock_sdk::sent_opcodes ==
+        std::vector<int>{static_cast<int>(URMA_OPC_SEND)});
+  CHECK(f.state->wire_send_order_.current() == 0);
+}
+
+
+#ifdef YLT_RPC_PERF_ENABLED
+TEST_CASE("socket mock synchronous drain outlives local performance handles") {
+  for (uint32_t mode : {1u, 2u}) {
+    fixture f(mode);
+    std::weak_ptr<state_type> weak = f.state;
+    auto owner = std::move(f.state);
+    owner->post_send(f.pool->get_buffer(), 1, [&](auto result) {
+      CHECK(result.first);
+      owner.reset();
+    });
+    mock_sdk::send_result = 1;
+    mock_sdk::flush_on_poll = true;
+    bool rejected = false;
+    owner->post_send(f.pool->get_buffer(), 1, [&](auto result) {
+      CHECK(result.first);
+      CHECK_FALSE(weak.expired());
+      rejected = true;
+    });
+    CHECK(rejected);
+    CHECK_FALSE(owner);
+    CHECK(weak.expired());
+    CHECK(f.pool->outstanding_buffer_count() == 0);
+  }
+}
+#endif
+
+
+TEST_CASE("socket mock disabled profiling leaves ordering statistics empty") {
+  scoped_profile profiling(false);
+  fixture f;
+  f.complete(1, 1, "B");
+  f.complete(0, 0, "A");
+  CHECK(f.receive() == "A");
+  CHECK(f.receive() == "B");
+  const auto stats = profile::get_ordering_statistics();
+  CHECK(stats.out_of_order_wr == 0);
+  CHECK(stats.max_buffered_wr == 0);
+  profile::flush_local_samples();
+  CHECK(profile::merged_counters()[static_cast<std::size_t>(
+            profile::stage::urma_recv_process)] == 0);
+  CHECK(profile::merged_counters()[static_cast<std::size_t>(
+            profile::stage::urma_order_wait)] == 0);
+}
+
+TEST_CASE("socket mock profiles ordered receive completion in all modes") {
+  scoped_profile profiling(true);
+  for (uint32_t mode : {0u, 1u, 2u}) {
+    fixture f(mode);
+    f.complete(0, 0, "A");
+    CHECK(f.receive() == "A");
+  }
+  profile::flush_local_samples();
+  CHECK(profile::merged_counters()[static_cast<std::size_t>(
+            profile::stage::urma_recv_process)] == 3);
+  CHECK(profile::merged_counters()[static_cast<std::size_t>(
+            profile::stage::urma_order_wait)] == 0);
+  CHECK(profile::get_ordering_statistics().out_of_order_wr == 0);
+}
+
+TEST_CASE("socket mock profiles cached WRs without counting duplicates") {
+  for (uint32_t rate : {1u, 2u}) {
+    scoped_profile profiling(true, rate);
+    fixture f;
+    f.complete(2, 2, "C");
+    f.complete(0, 1, "B");
+    f.complete(0, 1, "duplicate");
+    f.complete(0, 0, "A");
+    CHECK(f.receive() == "A");
+    CHECK(f.receive() == "B");
+    CHECK(f.receive() == "C");
+    const auto stats = profile::get_ordering_statistics();
+    CHECK(stats.out_of_order_wr == 2);
+    CHECK(stats.max_buffered_wr == 2);
+    const auto wait = static_cast<std::size_t>(profile::stage::urma_order_wait);
+    // Wait samples publish immediately, even if no further CQE arrives.
+    CHECK(profile::merged_counters()[wait] == 2);
+    CHECK(profile::merged_samples()[wait][0].size() == 2 / rate);
+    profile::flush_local_samples();
+    CHECK(profile::merged_counters()[static_cast<std::size_t>(
+              profile::stage::urma_recv_process)] == 4);
+    std::ostringstream output;
+    profile::print(output);
+    CHECK(output.str().find("out_of_order_wr=2 max_buffered_wr=2") !=
+          std::string::npos);
+    CHECK(output.str().find("urma.recv_process") != std::string::npos);
+    CHECK(output.str().find("urma.order_wait") != std::string::npos);
+    CHECK(output.str().find("p95=") != std::string::npos);
+  }
+}
+
+TEST_CASE("socket mock discarded cache does not become a delivery wait sample") {
+  scoped_profile profiling(true);
+  fixture f;
+  f.complete(0, 1, "held");
+  f.state->close();
+  CHECK(profile::get_ordering_statistics().out_of_order_wr == 1);
+  CHECK(profile::get_ordering_statistics().max_buffered_wr == 1);
+  profile::flush_local_samples();
+  CHECK(profile::merged_counters()[static_cast<std::size_t>(
+            profile::stage::urma_order_wait)] == 0);
+}
+
+TEST_CASE("socket mock check mode reports disorder without cache depth") {
+  scoped_profile profiling(true);
+  fixture f(1);
+  f.complete(0, 1, "tail");
+  CHECK(f.state->has_close_);
+  CHECK(profile::get_ordering_statistics().out_of_order_wr == 1);
+  CHECK(profile::get_ordering_statistics().max_buffered_wr == 0);
+}
+
+TEST_CASE("socket mock ordering counters reset between measurements") {
+  scoped_profile profiling(true);
+  profile::record_out_of_order(3);
+  profile::record_out_of_order(1);
+  CHECK(profile::get_ordering_statistics().out_of_order_wr == 2);
+  CHECK(profile::get_ordering_statistics().max_buffered_wr == 3);
+  profile::reset_merged();
+  CHECK(profile::get_ordering_statistics().out_of_order_wr == 0);
+  CHECK(profile::get_ordering_statistics().max_buffered_wr == 0);
+  profile::record_out_of_order(1);
+  CHECK(profile::get_ordering_statistics().out_of_order_wr == 1);
+  CHECK(profile::get_ordering_statistics().max_buffered_wr == 1);
+}
+
+
+TEST_CASE("socket mock ordering counters aggregate concurrent IO threads") {
+  scoped_profile profiling(true);
+  std::vector<std::thread> workers;
+  for (uint32_t depth = 1; depth <= 4; ++depth) {
+    workers.emplace_back([depth] {
+      for (int i = 0; i < 100; ++i)
+        profile::record_out_of_order(depth);
+    });
+  }
+  for (auto& worker : workers)
+    worker.join();
+  CHECK(profile::get_ordering_statistics().out_of_order_wr == 400);
+  CHECK(profile::get_ordering_statistics().max_buffered_wr == 4);
+}
+
+extern "C" urma_status_t urma_modify_jetty(urma_jetty_t*, urma_jetty_attr_t*) {
+  return URMA_SUCCESS;
+}
+extern "C" int urma_poll_jfc(urma_jfc_t*, int, urma_cr_t* records) {
+  if (mock_sdk::flush_on_poll) {
+    records[0] = {};
+    records[0].status = URMA_CR_WR_FLUSH_ERR_DONE;
+    records[0].flag.bs.jetty = 1;
+    records[0].local_id = 0;  // The fixture's local_jetty_id_.
+    return 1;
+  }
+  return mock_sdk::poll_result;
+}
+extern "C" urma_status_t urma_rearm_jfc(urma_jfc_t*, bool) {
+  return mock_sdk::rearm_result;
+}
+
 #endif

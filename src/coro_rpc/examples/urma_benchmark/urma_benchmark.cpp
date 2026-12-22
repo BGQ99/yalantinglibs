@@ -577,7 +577,8 @@ void print_latency_result(std::vector<uint64_t>& samples) {
   std::cout << std::fixed << std::setprecision(2)
             << "latency_us count=" << samples.size() << " avg=" << avg
             << " min=" << samples.front() << " p50=" << percentile(0.50)
-            << " p90=" << percentile(0.90) << " p99=" << percentile(0.99)
+            << " p90=" << percentile(0.90) << " p95=" << percentile(0.95)
+            << " p99=" << percentile(0.99)
             << " p999=" << percentile(0.999) << " max=" << samples.back()
             << "\n";
 }
@@ -596,11 +597,15 @@ Lazy<void> run_latency(const options_t& opt, const std::string& payload) {
             << opt.latency_iters << std::endl;
   coro_io::urma_benchmark_profile::configure(opt.profile,
                                              opt.profile_sample_rate);
+  uint64_t attempts = 0;
+  uint64_t errors = 0;
   for (uint32_t i = 0; i < opt.latency_iters; ++i) {
+    ++attempts;
     auto begin = std::chrono::steady_clock::now();
     bool ok = co_await issue_rpc_call(client, payload, opt.rpc);
     auto end = std::chrono::steady_clock::now();
     if (!ok) {
+      ++errors;
       ELOG_ERROR << "latency call failed at iteration " << i;
       break;
     }
@@ -610,6 +615,12 @@ Lazy<void> run_latency(const options_t& opt, const std::string& payload) {
   }
   coro_io::urma_benchmark_profile::configure(false, opt.profile_sample_rate);
   print_latency_result(samples);
+  const auto failure_rate =
+      attempts ? static_cast<double>(errors) / attempts : 0.0;
+  std::cout << "latency attempts=" << attempts << " errors=" << errors
+            << " failure_rate=" << std::scientific << std::setprecision(6)
+            << failure_rate
+            << std::fixed << std::setprecision(2) << "\n";
   status("latency test finished");
 }
 
@@ -617,13 +628,14 @@ struct worker_result_t {
   uint64_t requests = 0;
   uint64_t errors = 0;
   uint64_t bytes = 0;
+  bool connection_closed = false;
 };
 
 Lazy<worker_result_t> throughput_worker(
     coro_rpc_client& client, const std::string& payload, std::string_view rpc,
     uint32_t pipeline_depth, std::chrono::steady_clock::time_point deadline) {
   worker_result_t stat;
-  while (std::chrono::steady_clock::now() < deadline) {
+  while (std::chrono::steady_clock::now() < deadline && !client.has_closed()) {
     std::vector<Lazy<bool>> calls;
     calls.reserve(pipeline_depth);
     for (uint32_t i = 0;
@@ -644,6 +656,7 @@ Lazy<worker_result_t> throughput_worker(
       stat.bytes += payload.size();
     }
   }
+  stat.connection_closed = client.has_closed();
   co_return stat;
 }
 
@@ -684,24 +697,36 @@ Lazy<void> run_throughput(const options_t& opt, const std::string& payload) {
   coro_io::urma_benchmark_profile::configure(false, opt.profile_sample_rate);
 
   worker_result_t total;
+  std::size_t closed_connections = 0;
   for (auto& item : results) {
     auto result = item.value();
     total.requests += result.requests;
     total.errors += result.errors;
     total.bytes += result.bytes;
+    closed_connections += result.connection_closed ? 1 : 0;
   }
 
   auto seconds =
       std::chrono::duration_cast<std::chrono::duration<double>>(end - begin)
           .count();
-  auto rps = static_cast<double>(total.requests) / seconds;
-  auto mbps = static_cast<double>(total.bytes) / seconds / 1024.0 / 1024.0;
+  auto rps = seconds > 0 ? static_cast<double>(total.requests) / seconds : 0.0;
+  auto mbps = seconds > 0
+                  ? static_cast<double>(total.bytes) / seconds / 1024.0 / 1024.0
+                  : 0.0;
+  const auto attempts = total.requests + total.errors;
+  const auto failure_rate =
+      attempts ? static_cast<double>(total.errors) / attempts : 0.0;
   std::cout << std::fixed << std::setprecision(2)
             << "throughput duration_s=" << seconds
             << " requests=" << total.requests << " errors=" << total.errors
+            << " attempts=" << attempts << " failure_rate=" << std::scientific
+            << std::setprecision(6)
+            << failure_rate << std::fixed << std::setprecision(2)
             << " rps=" << rps << " payload_mib_per_s=" << mbps
             << " workers=" << clients.size()
-            << " connections=" << opt.connections << "\n";
+            << " connections=" << opt.connections
+            << " closed_connections=" << closed_connections
+            << " partial=" << (closed_connections != 0) << "\n";
   status("throughput test finished");
 }
 
@@ -849,6 +874,10 @@ int run_server(const options_t& opt) {
     syncAwait(run_raw_server(opt));
     return 0;
   }
+  coro_io::urma_benchmark_profile::configure(opt.profile,
+                                             opt.profile_sample_rate);
+  if (opt.profile)
+    coro_io::urma_benchmark_profile::start_periodic_printer();
   std::cout << "[urma_benchmark] server starting, listen=" << opt.host << ":"
             << opt.port << ", device=" << opt.device
             << ", eid_index=" << opt.eid_index

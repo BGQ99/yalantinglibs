@@ -60,6 +60,7 @@
 #include "ylt/coro_io/urma/urma_buffer.hpp"
 #include "ylt/coro_io/urma/urma_device.hpp"
 #include "ylt/coro_io/urma/urma_jfc_group.hpp"
+#include "ylt/coro_io/urma/urma_ordering.hpp"
 #include "ylt/easylog.hpp"
 #include "ylt/struct_pack.hpp"
 
@@ -165,6 +166,26 @@ struct urma_socket_shared_state_t
 #endif
   };
 
+  struct ordered_recv {
+    urma_buffer_pool_t* pool;
+    urma_buffer_t buffer;
+    std::size_t length;
+    uint64_t queued_at_ns = 0;
+
+    ordered_recv(urma_buffer_pool_t* p, urma_buffer_t b, std::size_t n)
+        : pool(p), buffer(b), length(n) {}
+    ordered_recv(ordered_recv&& other) noexcept
+        : pool(other.pool), buffer(std::exchange(other.buffer, {})),
+          length(other.length),
+          queued_at_ns(std::exchange(other.queued_at_ns, 0)) {}
+    ~ordered_recv() {
+      if (buffer)
+        pool->return_buffer(buffer);
+    }
+  };
+  using receive_ordering =
+      urma_receive_ordering<ordered_recv, kUrmaOrderSequenceBits>;
+
   struct pending_recv {
     std::pair<std::error_code, std::size_t> result;
     urma_buffer_t buffer;
@@ -180,6 +201,7 @@ struct urma_socket_shared_state_t
         socket_(executor->get_asio_executor()),
         poll_timer_(executor->get_asio_executor()),
         drain_timer_(executor->get_asio_executor()),
+        order_timer_(executor->get_asio_executor()),
         recv_buffer_cnt_(recv_buffer_cnt),
         recv_queue_(recv_buffer_cnt + 1),
         recv_result_(cq_size),
@@ -471,7 +493,197 @@ struct urma_socket_shared_state_t
                              : std::make_error_code(std::errc::io_error);
   }
 
+  void configure_ordering(uint32_t mode, std::size_t window,
+                          std::chrono::milliseconds timeout) {
+    order_mode_ = mode;
+    if (!mode)
+      return;
+    std::size_t capacity = 1;
+    while (capacity < recv_buffer_cnt_)
+      capacity *= 2;
+    ordered_recv_slots_ =
+        std::make_unique<seq_slot_ring<urma_buffer_t>>(capacity);
+    free_recv_tokens_.reserve(recv_buffer_cnt_);
+    for (std::size_t i = 0; i < recv_buffer_cnt_; ++i)
+      free_recv_tokens_.push_back(static_cast<uint32_t>(capacity + i));
+    if (mode == 2)
+      recv_order_ = std::make_unique<receive_ordering>(window, timeout);
+  }
+
+  std::error_code post_ordered_recv(urma_buffer_t buffer) {
+    if (free_recv_tokens_.empty()) {
+      buffer_pool_->return_buffer(buffer);
+      return std::make_error_code(std::errc::no_buffer_space);
+    }
+    const auto token = free_recv_tokens_.back();
+    free_recv_tokens_.pop_back();
+    if (!ordered_recv_slots_->push(token, std::move(buffer))) {
+      free_recv_tokens_.push_back(token);
+      buffer_pool_->return_buffer(buffer);
+      return std::make_error_code(std::errc::protocol_error);
+    }
+    // urma_buffer_t is a descriptor. The slot now owns the posted resource.
+    urma_sge_t sge{reinterpret_cast<uint64_t>(buffer.addr),
+                   static_cast<uint32_t>(buffer.length),
+                   static_cast<urma_target_seg_t*>(buffer.seg), nullptr};
+    urma_jfr_wr_t wr{{&sge, 1},
+                    encode_ctx(urma_ctx_op::recv,
+                               group_ ? group_sid_.load() : 0, token),
+                    nullptr};
+    urma_jfr_wr_t* bad_wr = nullptr;
+    auto ec = make_urma_error(urma_post_jfr_wr(jfr_.get(), &wr, &bad_wr));
+    if (ec && bad_wr == &wr) {
+      auto rejected = ordered_recv_slots_->take(token);
+      buffer_pool_->return_buffer(*rejected);
+      free_recv_tokens_.push_back(token);
+    }
+    else if (ec) {
+      // Keep the slot until the jetty drains when acceptance is unknown.
+      fail_on_error_completion(ec);
+    }
+    return ec;
+  }
+
+  void update_order_deadline() {
+    const auto deadline = recv_order_->deadline();
+    if (deadline == armed_order_deadline_)
+      return;
+    armed_order_deadline_ = deadline;
+    order_timer_.cancel();
+    if (!deadline || has_close_)
+      return;
+    order_timer_.expires_at(*deadline);
+    order_timer_.async_wait(
+        [weak = weak_from_this(), deadline](const std::error_code& ec) {
+          auto self = weak.lock();
+          if (ec || !self || self->has_close_ ||
+              self->armed_order_deadline_ != deadline)
+            return;
+          if (self->recv_order_->check_timeout(receive_ordering::clock::now()))
+            self->fail_on_error_completion(
+                std::make_error_code(std::errc::timed_out));
+        });
+  }
+
+  void deliver_ordered_recv(ordered_recv&& completed) {
+    if (has_close_)
+      return;
+    if (completed.queued_at_ns) {
+      urma_benchmark_profile::record_order_wait(
+          std::exchange(completed.queued_at_ns, 0), completed.length);
+    }
+    if (completed.length == 0) {
+      peer_close_ = true;
+      fail_on_error_completion(
+          std::make_error_code(std::errc::connection_reset));
+      return;
+    }
+    if (recv_callback_) {
+      recv_buffer_ = std::exchange(completed.buffer, {});
+      resume({{}, completed.length}, std::move(recv_callback_));
+      return;
+    }
+    if (recv_result_.full()) {
+      fail_on_error_completion(
+          std::make_error_code(std::errc::no_buffer_space));
+      return;
+    }
+    recv_result_.push(pending_recv{
+        {{}, completed.length}, std::exchange(completed.buffer, {})});
+  }
+
+  void on_ordered_recv_completion(const urma_cr_t& cr, bool profiling) {
+    if (has_close_)
+      return;
+    // Delivery can run arbitrary coroutine code, including socket destruction.
+    auto self = shared_from_this();
+    const auto ctx = decode_ctx(cr.user_ctx);
+    const auto sid = group_ ? static_cast<uint32_t>(group_sid_.load()) : 0;
+    if (ctx.op != urma_ctx_op::recv || ctx.sid != sid) {
+      fail_on_error_completion(
+          std::make_error_code(std::errc::protocol_error));
+      return;
+    }
+    auto buffer = ordered_recv_slots_->take(ctx.seq);
+    if (!buffer) {
+      fail_on_error_completion(
+          std::make_error_code(std::errc::protocol_error));
+      return;
+    }
+    free_recv_tokens_.push_back(
+        ctx.seq + static_cast<uint32_t>(ordered_recv_slots_->capacity()));
+    ordered_recv completed(buffer_pool_.get(), *buffer, cr.completion_len);
+    if (cr.status != URMA_CR_SUCCESS) {
+      log_completion_error(cr);
+      fail_on_error_completion(std::make_error_code(std::errc::io_error));
+      return;
+    }
+    using sequence = urma_order_sequence<kUrmaOrderSequenceBits>;
+    if (cr.opcode != URMA_CR_OPC_SEND_WITH_IMM ||
+        cr.imm_data > sequence::mask || cr.completion_len > buffer->length) {
+      fail_on_error_completion(
+          std::make_error_code(std::errc::protocol_error));
+      return;
+    }
+    const auto incoming = static_cast<uint32_t>(cr.imm_data);
+    if (order_mode_ == 1 && incoming != check_recv_sequence_) {
+      if (profiling)
+        urma_benchmark_profile::record_out_of_order(0);
+      ELOG_WARN << "URMA WR sequence mismatch: expected="
+                << check_recv_sequence_ << ", received=" << incoming;
+      fail_on_error_completion(
+          std::make_error_code(std::errc::protocol_error));
+      return;
+    }
+    auto refill_ec = fill_recv_queue();
+    if (refill_ec) {
+      fail_on_error_completion(refill_ec);
+      return;
+    }
+    if (order_mode_ == 1) {
+      check_recv_sequence_ = sequence::next(check_recv_sequence_);
+      deliver_ordered_recv(std::move(completed));
+      return;
+    }
+    const auto now = receive_ordering::clock::now();
+    if (profiling && incoming != recv_order_->expected())
+      completed.queued_at_ns = urma_benchmark_profile::now_ns();
+    const auto result = recv_order_->accept(incoming, std::move(completed), now);
+    if (result != urma_order_result::buffered)
+      completed.queued_at_ns = 0;
+    if (profiling && (result == urma_order_result::buffered ||
+                      result == urma_order_result::window_exceeded))
+      urma_benchmark_profile::record_out_of_order(recv_order_->buffered());
+    if (result == urma_order_result::ready) {
+      deliver_ordered_recv(std::move(completed));
+      while (!has_close_) {
+        auto next = recv_order_->pop_ready(now);
+        if (!next)
+          break;
+        deliver_ordered_recv(std::move(*next));
+      }
+    }
+    else if (result != urma_order_result::buffered &&
+             result != urma_order_result::duplicate) {
+      ELOG_WARN << "URMA WR ordering failed: expected="
+                << recv_order_->expected() << ", received=" << incoming
+                << ", reason=" << static_cast<int>(result);
+      fail_on_error_completion(std::make_error_code(
+          result == urma_order_result::timed_out ? std::errc::timed_out
+                                                 : std::errc::protocol_error));
+      return;
+    }
+    if (!has_close_)
+      update_order_deadline();
+  }
+
+  std::size_t posted_recv_count() const noexcept {
+    return order_mode_ ? ordered_recv_slots_->in_flight() : recv_queue_.size();
+  }
+
   std::error_code post_recv(urma_buffer_t buffer) {
+    if (order_mode_)
+      return post_ordered_recv(buffer);
     urma_sge_t sge{reinterpret_cast<uint64_t>(buffer.addr),
                    static_cast<uint32_t>(buffer.length),
                    static_cast<urma_target_seg_t*>(buffer.seg), nullptr};
@@ -496,7 +708,7 @@ struct urma_socket_shared_state_t
     // deleted, and a buffer posted now would never be returned.
     if (has_close_ || !jfr_)
       return std::make_error_code(std::errc::not_connected);
-    while (recv_queue_.size() < recv_buffer_cnt_) {
+    while (posted_recv_count() < recv_buffer_cnt_) {
       auto buffer = buffer_pool_->get_buffer();
       if (!buffer)
         return std::make_error_code(std::errc::no_buffer_space);
@@ -518,6 +730,9 @@ struct urma_socket_shared_state_t
     }
 
 #ifdef YLT_RPC_PERF_ENABLED
+    // Declared before local handles so their slots outlive every callback,
+    // including a close that drains synchronously and releases the owner.
+    auto self = weak_from_this().lock();
     auto slots = std::span(perf_send_slots_.get(), perf_send_capacity_);
     auto completion = ylt::rpc_perf::SlotHandle::acquire(slots);
     auto* cq_point = completion.get();
@@ -531,7 +746,9 @@ struct urma_socket_shared_state_t
     urma_send_wr_t send_wr{};
     send_wr.src = sg;
     urma_jfs_wr_t wr{};
-    wr.opcode = URMA_OPC_SEND;
+    wr.opcode = order_mode_ ? URMA_OPC_SEND_IMM : URMA_OPC_SEND;
+    if (order_mode_)
+      send_wr.imm_data = wire_send_order_.current();
     wr.flag.bs.complete_enable = 1;
     wr.tjetty = remote_jetty_.get();
     uint32_t seq = 0;
@@ -547,8 +764,10 @@ struct urma_socket_shared_state_t
 #endif
         if (buffer)
           buffer_pool_->return_buffer(buffer);
-        resume({std::make_error_code(std::errc::no_buffer_space), 0},
-               std::move(callback));
+        const auto ec = std::make_error_code(std::errc::no_buffer_space);
+        if (order_mode_)
+          close(ec);
+        resume({ec, 0}, std::move(callback));
         return;
       }
       // seq 0 with sid 0 would encode to user_ctx == 0, which the group treats
@@ -569,8 +788,10 @@ struct urma_socket_shared_state_t
         // collision): push leaves the value untouched, so settle it here.
         if (reserved->buffer)
           buffer_pool_->return_buffer(reserved->buffer);
-        resume({std::make_error_code(std::errc::no_buffer_space), 0},
-               std::move(reserved->callback));
+        const auto ec = std::make_error_code(std::errc::no_buffer_space);
+        if (order_mode_)
+          close(ec);
+        resume({ec, 0}, std::move(reserved->callback));
         return;
       }
       wr.user_ctx = encode_ctx(urma_ctx_op::send, group_sid_.load(), seq);
@@ -597,9 +818,49 @@ struct urma_socket_shared_state_t
                       PerfLevel::DEBUG, true);
     }
 #endif
+    if (order_mode_) {
+      const auto outcome = !ec ? urma_post_outcome::accepted
+                               : bad_wr == &wr ? urma_post_outcome::rejected
+                                                : urma_post_outcome::unknown;
+      wire_send_order_.finish(outcome);
+      if (outcome == urma_post_outcome::rejected) {
+        // async_write fills the window before observing callbacks. Closing
+        // prevents a later payload from reusing this rejected WR's sequence.
+        if (group_) {
+          auto pending = send_slots_->take(seq);
+#ifdef YLT_RPC_PERF_ENABLED
+          pending->completion.end(false);
+#endif
+          if (pending->buffer)
+            buffer_pool_->return_buffer(pending->buffer);
+          close(ec);
+          resume({ec, 0}, std::move(pending->callback));
+        }
+        else {
+          if (buffer)
+            buffer_pool_->return_buffer(buffer);
+          close(ec);
+          resume({ec, 0}, std::move(callback));
+        }
+        return;
+      }
+      if (outcome == urma_post_outcome::unknown) {
+        // The provider may still own the buffer. Preserve it until drain.
+        if (!group_) {
+          send_callbacks_.push(pending_send{
+              std::move(buffer), length, std::move(callback)
+#ifdef YLT_RPC_PERF_ENABLED
+              , std::move(completion)
+#endif
+          });
+        }
+        fail_on_error_completion(ec);
+        return;
+      }
+    }
     if (ec) {
       if (group_) {
-        // Release the reservation; the post never reached the hardware.
+        // Legacy mode retains its original post-error handling.
         auto pending = send_slots_->take(seq);
         if (pending) {
           if (pending->buffer)
@@ -722,6 +983,10 @@ struct urma_socket_shared_state_t
   // later WR would only flush. Fail all pending work and close instead of
   // re-posting into the failed jetty.
   void fail_on_error_completion(std::error_code ec) {
+    if (order_mode_) {
+      close(ec);
+      return;
+    }
     fail_pending(ec);
     close();
   }
@@ -745,6 +1010,11 @@ struct urma_socket_shared_state_t
 #endif
       if (pending.buffer)
         buffer_pool_->return_buffer(pending.buffer);
+      if (ec && order_mode_) {
+        close(ec);
+        resume({ec, pending.length}, std::move(pending.callback));
+        return;
+      }
       resume({ec, pending.length}, std::move(pending.callback));
       if (ec) {
         fail_on_error_completion(ec);
@@ -770,6 +1040,11 @@ struct urma_socket_shared_state_t
 #endif
     if (pending->buffer)
       buffer_pool_->return_buffer(pending->buffer);
+    if (ec && order_mode_) {
+      close(ec);
+      resume({ec, pending->length}, std::move(pending->callback));
+      return;
+    }
     resume({ec, pending->length}, std::move(pending->callback));
     if (ec) {
       fail_on_error_completion(ec);
@@ -779,6 +1054,32 @@ struct urma_socket_shared_state_t
   }
 
   void on_recv_completion(const urma_cr_t& cr) override {
+    if (has_close_)
+      return;
+    const bool profiling = urma_benchmark_profile::enabled();
+    const auto begin = profiling ? urma_benchmark_profile::now_ns() : 0;
+    const auto length = cr.completion_len;
+    process_recv_completion(cr, profiling);
+    if (profiling)
+      urma_benchmark_profile::record_since_with_size(
+          urma_benchmark_profile::stage::urma_recv_process, begin, length);
+  }
+
+  void process_recv_completion(const urma_cr_t& cr, bool profiling) {
+    if (order_mode_) {
+#ifdef YLT_RPC_PERF_ENABLED
+      auto self = shared_from_this();
+      ylt::rpc_perf::Point recv(
+          perf_server_ ? PerfKey::YLT_URMA_S_RECV_PROCESS
+                       : PerfKey::YLT_URMA_C_RECV_PROCESS,
+          PerfLevel::KEY_MODULE);
+#endif
+      on_ordered_recv_completion(cr, profiling);
+#ifdef YLT_RPC_PERF_ENABLED
+      recv.end(!has_close_);
+#endif
+      return;
+    }
     // close() already failed the pending receive; posted buffers still in
     // recv_queue_ are returned by release_resources().
     if (has_close_)
@@ -869,8 +1170,7 @@ struct urma_socket_shared_state_t
   }
 
   void on_group_error(std::error_code ec) override {
-    fail_pending(ec);
-    close();
+    fail_on_error_completion(ec);
   }
 
   // Timer-mode sleep path (only used when poll_spin_ is false).
@@ -907,8 +1207,7 @@ struct urma_socket_shared_state_t
         return;
       auto [poll_ec, completion_count] = poll_completion();
       if (poll_ec) {
-        fail_pending(poll_ec);
-        close();
+        fail_on_error_completion(poll_ec);
         return;
       }
       if (poll_spin_)
@@ -1027,8 +1326,7 @@ struct urma_socket_shared_state_t
       if (urma_rearm_jfc(jfc(), false) != URMA_SUCCESS) {
         auto [drain_ec, drained] = poll_completion();
         if (drain_ec) {
-          fail_pending(drain_ec);
-          close();
+          fail_on_error_completion(drain_ec);
           break;
         }
         if (urma_rearm_jfc(jfc(), false) != URMA_SUCCESS) {
@@ -1100,8 +1398,7 @@ struct urma_socket_shared_state_t
         const bool has_pending = !send_callbacks_.empty() || recv_callback_;
         auto [poll_ec, n] = poll_completion();
         if (poll_ec) {
-          fail_pending(poll_ec);
-          close();
+          fail_on_error_completion(poll_ec);
           goto loop_end;
         }
         if (n > 0) {
@@ -1197,6 +1494,10 @@ struct urma_socket_shared_state_t
               << (ec ? ec.message() : std::string("end of stream"))
               << "); closing the socket";
     peer_close_ = true;
+    if (order_mode_) {
+      close(std::make_error_code(std::errc::connection_reset));
+      return;
+    }
     fail_pending(std::make_error_code(std::errc::connection_reset));
     close();
   }
@@ -1307,16 +1608,22 @@ struct urma_socket_shared_state_t
   // close, error completions, group failure, async events and the destructor.
   // It settles all callbacks at once and starts the jetty drain; the hardware
   // resources and buffers are released by finish_drain().
-  void close() {
+  void close(std::error_code ec =
+                 std::make_error_code(std::errc::operation_canceled)) {
     if (has_close_.exchange(true))
       return;
+    // Error callbacks may release the caller's last owning reference.
+    auto self = weak_from_this().lock();
     std::error_code ignored;
     poll_timer_.cancel();
+    order_timer_.cancel();
+    if (recv_order_)
+      recv_order_->clear();
     if (event_fd_)
       event_fd_->cancel(ignored);
     socket_.cancel(ignored);
     socket_.close(ignored);
-    fail_pending(std::make_error_code(std::errc::operation_canceled));
+    fail_pending(ec);
     begin_drain();
   }
 
@@ -1443,6 +1750,11 @@ struct urma_socket_shared_state_t
       auto buffer = recv_queue_.pop();
       buffer_pool_->return_buffer(buffer);
     }
+    if (ordered_recv_slots_) {
+      ordered_recv_slots_->drain_each([this](urma_buffer_t&& buffer) {
+        buffer_pool_->return_buffer(buffer);
+      });
+    }
     const int sid = group_sid_.exchange(-1);
     if (group_ && sid >= 0)
       group_->detach(sid);
@@ -1513,6 +1825,7 @@ struct urma_socket_shared_state_t
   asio::ip::tcp::socket socket_;
   asio::steady_timer poll_timer_;
   asio::steady_timer drain_timer_;
+  asio::steady_timer order_timer_;
   std::unique_ptr<urma_jfc_t, urma_deleter> jfc_;
   std::unique_ptr<urma_jfr_t, urma_deleter> jfr_;
   std::unique_ptr<urma_jetty_t, urma_deleter> jetty_;
@@ -1524,6 +1837,13 @@ struct urma_socket_shared_state_t
   std::unique_ptr<urma_target_seg_t, urma_deleter> remote_seg_;
   std::size_t recv_buffer_cnt_;
   circle_buffer<urma_buffer_t> recv_queue_;
+  uint32_t order_mode_ = 0;
+  uint32_t check_recv_sequence_ = 0;
+  urma_send_ordering wire_send_order_;
+  std::unique_ptr<receive_ordering> recv_order_;
+  std::unique_ptr<seq_slot_ring<urma_buffer_t>> ordered_recv_slots_;
+  std::vector<uint32_t> free_recv_tokens_;
+  std::optional<receive_ordering::time_point> armed_order_deadline_;
   circle_buffer<pending_recv> recv_result_;
   circle_buffer<pending_send> send_callbacks_;
   callback_t recv_callback_;
@@ -1646,6 +1966,9 @@ class urma_socket_t {
     // connection is closed after the handshake and a vanished peer is never
     // noticed. Costs one fd per connection.
     bool tcp_liveness = true;
+    uint32_t order_mode = 0;
+    uint32_t order_window = 64;
+    uint32_t order_timeout_ms = 1000;
   };
 
   enum io_type { recv = 0, send = 1 };
@@ -1661,6 +1984,16 @@ class urma_socket_t {
     uint32_t seg_ctx_size;
     constexpr static auto struct_pack_config = struct_pack::DISABLE_TYPE_INFO;
   };
+
+#ifdef YLT_URMA_ORDERING_MOCK
+  friend struct urma_handshake_test;
+  // Test-only construction uses the Mock fixture's existing state and pool.
+  urma_socket_t(ExecutorWrapper<>* executor,
+                std::shared_ptr<detail::urma_socket_shared_state_t> state,
+                uint32_t buffer_size, std::size_t send_window)
+      : executor_(executor), state_(std::move(state)),
+        buffer_size_(buffer_size), send_window_size_(send_window) {}
+#endif
 
   urma_socket_t(ExecutorWrapper<>* executor, const config_t& config)
       : executor_(executor) {
@@ -1917,6 +2250,12 @@ class urma_socket_t {
       kUrmaHandshakePrefix.size() + kUrmaSocketInfoSize.size();
 
   void init(config_t config) {
+    if (config.order_mode > 2 || config.order_window == 0 ||
+        config.order_window >=
+            detail::urma_order_sequence<detail::kUrmaOrderSequenceBits>::half_range ||
+        config.order_timeout_ms == 0) {
+      throw std::invalid_argument("Invalid URMA ordering configuration");
+    }
     ELOG_INFO << "URMA socket init requested: device=" << config.device_name
               << ", eid_index=" << config.eid_index
               << ", tp_type=" << static_cast<int>(config.tp_type)
@@ -1925,6 +2264,9 @@ class urma_socket_t {
               << ", send_buffer_cnt=" << config.send_buffer_cnt
               << ", buffer_size=" << config.buffer_size
               << ", max_memory_usage=" << config.max_memory_usage
+              << ", order_mode=" << config.order_mode
+              << ", order_window=" << config.order_window
+              << ", order_timeout_ms=" << config.order_timeout_ms
               << ", executor=" << executor_;
     constexpr uint32_t ctp_max_send_size = 4 * 1024;
     if (config.tp_type == URMA_CTP && config.buffer_size > ctp_max_send_size) {
@@ -1969,6 +2311,8 @@ class urma_socket_t {
         conf_.send_buffer_cnt, conf_.cq_size);
     buffer_size_ = std::min<uint32_t>(conf_.buffer_size,
                                       state_->buffer_pool_->buffer_size());
+    state_->configure_ordering(conf_.order_mode, conf_.order_window,
+                               std::chrono::milliseconds(conf_.order_timeout_ms));
     state_->busy_poll_budget_ = conf_.busy_poll_budget;
     state_->pending_poll_budget_ = conf_.pending_poll_budget;
     state_->jfc_moderate_count_ = conf_.jfc_moderate_count;
@@ -2014,16 +2358,29 @@ class urma_socket_t {
     std::vector<uint8_t> seg_ctx;
     if (!buffer_pool()->export_seg_ctx(seg_ctx))
       co_return std::make_error_code(std::errc::io_error);
+    co_return co_await write_handshake_frame(seg_ctx);
+  }
+
+  async_simple::coro::Lazy<std::error_code> write_handshake_frame(
+      const std::vector<uint8_t>& seg_ctx) {
     auto info = make_local_info();
     info.seg_ctx_size = static_cast<uint32_t>(seg_ctx.size());
 
     std::array<char, kUrmaHandshakeHeaderSize> bytes{};
     std::copy(kUrmaHandshakePrefix.begin(), kUrmaHandshakePrefix.end(),
               bytes.begin());
+    if (conf_.order_mode)
+      bytes[1] = 3;
     struct_pack::serialize_to(bytes.data() + kUrmaHandshakePrefix.size(),
                               kUrmaSocketInfoSize, info);
-    const std::array<asio::const_buffer, 2> buffers{
-        asio::buffer(bytes), asio::buffer(seg_ctx)};
+    const std::array<uint8_t, 2> capabilities{
+        static_cast<uint8_t>(conf_.order_mode), detail::kUrmaOrderSequenceBits};
+    const std::array<asio::const_buffer, 4> buffers{
+        asio::buffer(bytes.data(), kUrmaHandshakePrefix.size()),
+        asio::buffer(capabilities.data(), conf_.order_mode ? capabilities.size() : 0),
+        asio::buffer(bytes.data() + kUrmaHandshakePrefix.size(),
+                     bytes.size() - kUrmaHandshakePrefix.size()),
+        asio::buffer(seg_ctx)};
     auto [ec, ignored] = co_await coro_io::async_write(state_->socket_, buffers);
     co_return ec;
   }
@@ -2046,10 +2403,24 @@ class urma_socket_t {
         co_return prefix_ec;
       bytes_read = kUrmaHandshakePrefix.size();
     }
-    if (!std::equal(kUrmaHandshakePrefix.begin(), kUrmaHandshakePrefix.end(),
-                    bytes.begin())) {
+    const auto expected_version = conf_.order_mode ? 3 : kUrmaHandshakeVersion;
+    if (bytes[0] != urma_md5_first_header || bytes[1] != expected_version) {
       ELOG_WARN << "Invalid URMA handshake magic or protocol version";
       co_return std::make_error_code(std::errc::protocol_error);
+    }
+    if (conf_.order_mode) {
+      if (bytes_read != kUrmaHandshakePrefix.size())
+        co_return std::make_error_code(std::errc::protocol_error);
+      std::array<uint8_t, 2> capabilities{};
+      auto [cap_ec, ignored_cap] = co_await coro_io::async_read(
+          state_->socket_, asio::buffer(capabilities));
+      if (cap_ec)
+        co_return cap_ec;
+      if (!detail::urma_order_compatible(conf_.order_mode, capabilities[0],
+                                         capabilities[1])) {
+        ELOG_WARN << "URMA ordering capability mismatch";
+        co_return std::make_error_code(std::errc::protocol_error);
+      }
     }
     auto [header_ec, ignored_header] = co_await coro_io::async_read(
         state_->socket_,

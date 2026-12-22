@@ -126,6 +126,21 @@ inline coro_io::urma_socket_t::config_t make_urma_rpc_config_from_env() {
     config.device_name = device;
   }
 
+  // Ordering options must fail explicitly instead of silently selecting mode 0.
+  const auto parse_order_option = [](const char* name, uint32_t& field) {
+    const char* value = urma_rpc_getenv(name);
+    if (value && *value && !urma_rpc_parse_integer(value, field))
+      throw std::invalid_argument(std::string("Invalid ") + name);
+  };
+  parse_order_option("MC_YLT_URMA_ORDER_MODE", config.order_mode);
+  parse_order_option("MC_YLT_URMA_ORDER_WINDOW", config.order_window);
+  parse_order_option("MC_YLT_URMA_ORDER_TIMEOUT_MS", config.order_timeout_ms);
+  if (config.order_mode > 2 || config.order_window == 0 ||
+      config.order_window >=
+          urma_order_sequence<kUrmaOrderSequenceBits>::half_range ||
+      config.order_timeout_ms == 0)
+    throw std::invalid_argument("Invalid URMA ordering configuration");
+
   urma_rpc_parse_env_integer("MC_YLT_URMA_EID_INDEX", config.eid_index);
   urma_rpc_parse_env_integer("MC_YLT_URMA_CQ_SIZE", config.cq_size);
   urma_rpc_parse_env_integer("MC_YLT_URMA_RECV_BUFFER_CNT",
