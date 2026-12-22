@@ -8,6 +8,7 @@ add_executable(coro_io_test
         test_rate_limiter.cpp
         test_coro_channel.cpp
         test_cancel.cpp
+        test_signal.cpp
         main.cpp
         )
 if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_SYSTEM_NAME MATCHES "Windows") # mingw-w64

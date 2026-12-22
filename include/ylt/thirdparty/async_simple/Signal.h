@@ -171,7 +171,26 @@ struct SignalSlotSharedState {
                 std::atomic<Handler*>& handlerPtr);
     void operator()(SignalType type, Signal* self);
     std::atomic<HandlerManager*> _handlerManager;
-    std::atomic<ChainedSignalHandler*> _chainedSignalHandler;
+    using Chain = std::shared_ptr<ChainedSignalHandler>;
+#if defined(__cpp_lib_atomic_shared_ptr) && __cpp_lib_atomic_shared_ptr >= 201711L
+    std::atomic<Chain> _chainedSignalHandler;
+    void setChain(Chain handler) noexcept {
+        _chainedSignalHandler.store(std::move(handler), std::memory_order_release);
+    }
+    Chain loadChain() const noexcept {
+        return _chainedSignalHandler.load(std::memory_order_acquire);
+    }
+#else
+    Chain _chainedSignalHandler;
+    void setChain(Chain handler) noexcept {
+        std::atomic_store_explicit(&_chainedSignalHandler, std::move(handler),
+                                   std::memory_order_release);
+    }
+    Chain loadChain() const noexcept {
+        return std::atomic_load_explicit(&_chainedSignalHandler,
+                                         std::memory_order_acquire);
+    }
+#endif
     std::atomic<SignalType> _filter;
     SignalSlotSharedState* _next;
 };
@@ -310,25 +329,22 @@ public:
     // bind a chained signal to this slot. all triggered signal will transfer to
     // this chainedSignal.
     void chainedSignal(Signal* chainedSignal) {
-        if (chainedSignal == nullptr) {
-            _node._chainedSignalHandler = nullptr;
-            return;
-        }
-
-        _node._chainedSignalHandler.store(
-            new detail::SignalSlotSharedState::ChainedSignalHandler(
+        std::shared_ptr<detail::SignalSlotSharedState::ChainedSignalHandler>
+            handler;
+        if (chainedSignal != nullptr) {
+            handler = std::make_shared<
+                detail::SignalSlotSharedState::ChainedSignalHandler>(
                 [chainedSignal =
                      chainedSignal->weak_from_this()](SignalType type) {
                     if (auto signal = chainedSignal.lock(); signal != nullptr) {
                         signal->emits(type);
                     }
-                }),
-            std::memory_order_release);
+                });
+        }
+        // An emitter may still be invoking the previous handler.
+        _node.setChain(std::move(handler));
     }
-    ~Slot() {
-        delete _node._chainedSignalHandler.exchange(nullptr,
-                                                    std::memory_order_release);
-    }
+    ~Slot() { _node.setChain(nullptr); }
 
 private:
     template <bool should_emplace>
@@ -428,8 +444,7 @@ inline void detail::SignalSlotSharedState::operator()(SignalType type,
                                                       Signal* self) {
     uint64_t state = type & _filter.load(std::memory_order_acquire);
     auto handlerManager = _handlerManager.load(std::memory_order_acquire);
-    if (auto* handler = _chainedSignalHandler.load(std::memory_order_acquire);
-        handler != nullptr && state) {
+    if (auto handler = loadChain(); handler != nullptr && state) {
         (*handler)(static_cast<SignalType>(state));
     }
     while (state && handlerManager) {
