@@ -109,6 +109,18 @@ TEST_CASE("urma rpc ordering env rejects invalid values") {
   }
 }
 
+TEST_CASE("reliable pool cannot silently fall back to native URMA") {
+  scoped_env_var pool("MC_YLT_URMA_POOL_ENABLE", "1");
+  scoped_env_var disabled("MC_YLT_URMA_RELIABILITY_ENABLE", "0");
+  CHECK_THROWS_AS(coro_io::detail::make_urma_rpc_config_from_env(),
+                  std::invalid_argument);
+#ifndef YLT_URMA_RELIABILITY_PROVIDER
+  scoped_env_var enabled("MC_YLT_URMA_RELIABILITY_ENABLE", "1");
+  CHECK_THROWS_AS(coro_io::detail::make_urma_rpc_config_from_env(),
+                  std::invalid_argument);
+#endif
+}
+
 TEST_CASE("urma rpc env enable parsing") {
   {
     scoped_env_var env("MC_YLT_URMA_ENABLE", "");
@@ -1082,6 +1094,11 @@ struct fixture {
 
 namespace coro_io {
 struct urma_handshake_test {
+  static void backend(urma_socket_t& socket, int version) {
+    socket.conf_.reliability = version >= 4;
+    socket.conf_.send_pool = version == 5;
+  }
+
   static auto write(urma_socket_t& socket, uint32_t mode,
                     const std::vector<uint8_t>& context) {
     socket.conf_.order_mode = mode;
@@ -1099,7 +1116,8 @@ struct urma_handshake_test {
 
 namespace {
 void check_handshake(uint32_t sender, uint32_t receiver, bool dispatched,
-                     bool bad_width = false, size_t truncate = 0) {
+                     bool bad_width = false, size_t truncate = 0,
+                     int tx_version = 0, int rx_version = 0) {
   using tcp = asio::ip::tcp;
   using handshake = coro_io::urma_handshake_test;
   using socket_type = coro_io::urma_socket_t;
@@ -1119,6 +1137,7 @@ void check_handshake(uint32_t sender, uint32_t receiver, bool dispatched,
   };
 
   const std::vector<uint8_t> context(sizeof(urma_seg_t) + 7, 0xa5);
+  handshake::backend(socket, tx_version);
   REQUIRE_FALSE(run(handshake::write(socket, sender, context)));
   f.state->socket_.shutdown(tcp::socket::shutdown_send);
   std::vector<char> frame(1024 + context.size());
@@ -1130,7 +1149,7 @@ void check_handshake(uint32_t sender, uint32_t receiver, bool dispatched,
       socket_type::urma_socket_info{}).size();
   REQUIRE(size == (sender ? 4 : 2) + header + context.size());
   CHECK(frame[0] == socket_type::urma_md5_first_header);
-  CHECK(frame[1] == (sender ? 3 : 2));
+  CHECK(frame[1] == (tx_version ? tx_version : sender ? 3 : 2));
   if (sender) {
     CHECK(static_cast<uint32_t>(frame[2]) == sender);
     CHECK(frame[3] == 21);
@@ -1144,12 +1163,13 @@ void check_handshake(uint32_t sender, uint32_t receiver, bool dispatched,
   peer.shutdown(tcp::socket::shutdown_send);
   socket_type::urma_socket_info info{};
   std::vector<uint8_t> received;
+  handshake::backend(socket, rx_version);
   auto error = run(handshake::read(socket, receiver, info, received,
                                    {frame.data(), skip}));
   if (truncate) {
     CHECK(error == asio::error::eof);
   }
-  else if (bad_width || sender != receiver) {
+  else if (bad_width || sender != receiver || tx_version != rx_version) {
     CHECK(error == std::errc::protocol_error);
   }
   else {
@@ -1173,6 +1193,9 @@ TEST_CASE("socket mock handshake checks wire versions and RPC dispatch") {
 }
 
 TEST_CASE("socket mock handshake rejects invalid width and truncated frames") {
+  for (int tx : {0, 4, 5})
+    for (int rx : {0, 4, 5})
+      check_handshake(2, 2, true, false, 0, tx, rx);
   check_handshake(2, 2, true, true);
   check_handshake(1, 1, false, false, 1);
   check_handshake(0, 0, true, false, sizeof(urma_seg_t) + 8);
