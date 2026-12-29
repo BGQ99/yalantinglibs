@@ -240,6 +240,11 @@ inline coro_io::urma_socket_t::config_t make_urma_rpc_config_from_env() {
     config.shared_jfc_idle_us = max_shared_jfc_idle_us;
   }
 
+  config.reliability = urma_rpc_env_flag("MC_YLT_URMA_RELIABILITY_ENABLE", false);
+  config.send_pool = urma_rpc_env_flag("MC_YLT_URMA_POOL_ENABLE", false);
+  config.pool_stats = urma_rpc_env_flag("MC_YLT_URMA_POOL_STATS", false);
+  parse_order_option("MC_YLT_URMA_SEND_JETTYS_PER_RAIL", config.send_jettys);
+  config.validate_backend();
   return config;
 }
 

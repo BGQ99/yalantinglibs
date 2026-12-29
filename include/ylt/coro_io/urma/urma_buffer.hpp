@@ -82,6 +82,10 @@ class urma_buffer_pool_t {
   size_t total_memory_size() const { return allocation_size_; }
   size_t free_buffer_count() const;
 #ifdef YLT_ENABLE_URMA
+  // A backend may borrow this registration while holding the pool alive.
+  urma_target_seg_t* registration() const noexcept {
+    return static_cast<urma_target_seg_t*>(seg_);
+  }
   urma_seg_t seg() const {
     return seg_ ? reinterpret_cast<urma_target_seg_t*>(seg_)->seg
                 : urma_seg_t{};

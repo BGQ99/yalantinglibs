@@ -64,6 +64,10 @@
 #include "ylt/easylog.hpp"
 #include "ylt/struct_pack.hpp"
 
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+#include YLT_URMA_RELIABILITY_PROVIDER
+#endif
+
 namespace coro_io {
 namespace detail {
 
@@ -223,6 +227,20 @@ struct urma_socket_shared_state_t
     return group_ ? group_->jfc() : jfc_.get();
   }
 
+  bool has_endpoint() const noexcept {
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+    if (backend_) return backend_->ready();
+#endif
+    return jetty_ != nullptr;
+  }
+
+  urma_target_jetty_t* target() const noexcept {
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+    if (backend_) return backend_->target();
+#endif
+    return remote_jetty_.get();
+  }
+
   bool shared_jfc() const noexcept { return static_cast<bool>(group_); }
 
   static void resume(std::pair<std::error_code, std::size_t> result,
@@ -293,6 +311,36 @@ struct urma_socket_shared_state_t
               << ", event_mode=" << event_mode
               << ", jfs_priority=" << static_cast<unsigned>(jfs_priority);
 
+    urma_jfr_cfg_t jfr_cfg{};
+    jfr_cfg.depth = static_cast<uint32_t>(recv_buffer_cnt_ + 1);
+    jfr_cfg.trans_mode = URMA_TM_RM;
+    jfr_cfg.max_sge = 1;
+    jfr_cfg.min_rnr_timer = URMA_TYPICAL_MIN_RNR_TIMER;
+    jfr_cfg.token_value.token = kUrmaTokenValue;
+    urma_jetty_cfg_t jetty_cfg{};
+    jetty_cfg.flag.bs.share_jfr = 1;
+    jetty_cfg.jfs_cfg.depth = static_cast<uint32_t>(send_buffer_cnt + 2);
+    jetty_cfg.jfs_cfg.trans_mode = URMA_TM_RM;
+    jetty_cfg.jfs_cfg.priority = jfs_priority;
+    jetty_cfg.jfs_cfg.max_sge = 1;
+    jetty_cfg.jfs_cfg.rnr_retry = URMA_TYPICAL_RNR_RETRY;
+    jetty_cfg.jfs_cfg.err_timeout = URMA_TYPICAL_ERR_TIMEOUT;
+
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+    if (backend_) {
+      event_mode_enabled_ = false;
+      urma_jetty_id_t id{};
+      if (!backend_->open(std::shared_ptr<urma_context_t>(device_, device_->context()),
+                          buffer_pool_, buffer_pool_->registration(), cq_size,
+                          jfr_cfg, jetty_cfg, retry_timeout_, id)) {
+        set_init_error("reliable device", EIO);
+        return false;
+      }
+      local_jetty_id_ = id.id;
+      local_jetty_uasid_ = id.uasid;
+      return true;
+    }
+#endif
     // Shared JFC: one completion queue per io_context, poll mode only. The
     // event-driven path keeps its per-socket jfce, so sharing is disabled
     // there.
@@ -389,12 +437,6 @@ struct urma_socket_shared_state_t
                 << ", jfce=" << (event_mode_enabled_ ? "bound" : "null");
     }
 
-    urma_jfr_cfg_t jfr_cfg{};
-    jfr_cfg.depth = static_cast<uint32_t>(recv_buffer_cnt_ + 1);
-    jfr_cfg.trans_mode = URMA_TM_RM;
-    jfr_cfg.max_sge = 1;
-    jfr_cfg.min_rnr_timer = URMA_TYPICAL_MIN_RNR_TIMER;
-    jfr_cfg.token_value.token = kUrmaTokenValue;
     jfr_cfg.jfc = jfc();
     errno = 0;
     jfr_.reset(urma_create_jfr(device_->context(), &jfr_cfg));
@@ -410,14 +452,6 @@ struct urma_socket_shared_state_t
     ELOG_INFO << "urma_create_jfr succeeded: jfr_id=" << jfr_->jfr_id.id
               << ", depth=" << jfr_cfg.depth;
 
-    urma_jetty_cfg_t jetty_cfg{};
-    jetty_cfg.flag.bs.share_jfr = 1;
-    jetty_cfg.jfs_cfg.depth = static_cast<uint32_t>(send_buffer_cnt + 2);
-    jetty_cfg.jfs_cfg.trans_mode = URMA_TM_RM;
-    jetty_cfg.jfs_cfg.priority = jfs_priority;
-    jetty_cfg.jfs_cfg.max_sge = 1;
-    jetty_cfg.jfs_cfg.rnr_retry = URMA_TYPICAL_RNR_RETRY;
-    jetty_cfg.jfs_cfg.err_timeout = URMA_TYPICAL_ERR_TIMEOUT;
     jetty_cfg.jfs_cfg.jfc = jfc();
     jetty_cfg.shared.jfr = jfr_.get();
     jetty_cfg.shared.jfc = jfc();
@@ -531,7 +565,11 @@ struct urma_socket_shared_state_t
                                group_ ? group_sid_.load() : 0, token),
                     nullptr};
     urma_jfr_wr_t* bad_wr = nullptr;
-    auto ec = make_urma_error(urma_post_jfr_wr(jfr_.get(), &wr, &bad_wr));
+    auto ec = make_urma_error(
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+        backend_ ? backend_->receive(wr, bad_wr) :
+#endif
+        urma_post_jfr_wr(jfr_.get(), &wr, &bad_wr));
     if (ec && bad_wr == &wr) {
       auto rejected = ordered_recv_slots_->take(token);
       buffer_pool_->return_buffer(*rejected);
@@ -559,9 +597,13 @@ struct urma_socket_shared_state_t
           if (ec || !self || self->has_close_ ||
               self->armed_order_deadline_ != deadline)
             return;
-          if (self->recv_order_->check_timeout(receive_ordering::clock::now()))
+          if (self->recv_order_->check_timeout(receive_ordering::clock::now())) {
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+            if (self->backend_) self->backend_->record_timeout();
+#endif
             self->fail_on_error_completion(
                 std::make_error_code(std::errc::timed_out));
+          }
         });
   }
 
@@ -649,6 +691,14 @@ struct urma_socket_shared_state_t
     if (profiling && incoming != recv_order_->expected())
       completed.queued_at_ns = urma_benchmark_profile::now_ns();
     const auto result = recv_order_->accept(incoming, std::move(completed), now);
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+    if (backend_) {
+      if (result == urma_order_result::buffered)
+        backend_->record_reorder(recv_order_->buffered());
+      if (result == urma_order_result::timed_out)
+        backend_->record_timeout();
+    }
+#endif
     if (result != urma_order_result::buffered)
       completed.queued_at_ns = 0;
     if (profiling && (result == urma_order_result::buffered ||
@@ -706,7 +756,11 @@ struct urma_socket_shared_state_t
   std::error_code fill_recv_queue() {
     // A handshake can resume after close(): the jfr may already be in drain or
     // deleted, and a buffer posted now would never be returned.
-    if (has_close_ || !jfr_)
+    if (has_close_ || (!jfr_
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+                       && !backend_
+#endif
+                       ))
       return std::make_error_code(std::errc::not_connected);
     while (posted_recv_count() < recv_buffer_cnt_) {
       auto buffer = buffer_pool_->get_buffer();
@@ -719,9 +773,59 @@ struct urma_socket_shared_state_t
     return {};
   }
 
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+  // Only the owner executor advances this queue. Never assign a later
+  // sequence while the front WR is still waiting for admission.
+  std::error_code pump_sends() {
+    while (!deferred_.empty()) {
+      auto& item = deferred_.front();
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= item.deadline)
+        return std::make_error_code(std::errc::timed_out);
+      urma_sge_t sge{reinterpret_cast<uint64_t>(item.send.buffer.addr),
+                     static_cast<uint32_t>(item.send.length), nullptr, nullptr};
+      urma_jfs_wr_t wr{};
+      wr.opcode = URMA_OPC_SEND_IMM;
+      wr.flag.bs.complete_enable = 1;
+      wr.tjetty = target();
+      wr.user_ctx = wire_send_order_.current();
+      wr.send.imm_data = wr.user_ctx;
+      if (item.send.length)
+        wr.send.src = {&sge, 1};
+      urma_jfs_wr_t* bad = nullptr;
+#ifdef YLT_RPC_PERF_ENABLED
+      ylt::rpc_perf::Point post(
+          perf_server_ ? PerfKey::YLT_URMA_S_SEND_POST : PerfKey::YLT_URMA_C_SEND_POST,
+          PerfLevel::MODULE);
+#endif
+      auto ec = make_urma_error(backend_->send(wr, bad));
+#ifdef YLT_RPC_PERF_ENABLED
+      post.end(!ec);
+#endif
+      if (ec && bad == &wr) {
+        if (ec.value() == EAGAIN)
+          return {};
+        return ec;
+      }
+      wire_send_order_.finish(ec ? urma_post_outcome::unknown
+                                 : urma_post_outcome::accepted);
+#ifdef YLT_RPC_PERF_ENABLED
+      if (auto* point = item.send.completion.get())
+        point->start(perf_server_ ? PerfKey::YLT_URMA_S_SEND_CQ_WAIT
+                                  : PerfKey::YLT_URMA_C_SEND_CQ_WAIT,
+                     PerfLevel::DEBUG, true);
+#endif
+      admitted_.push({wr.user_ctx, item.deadline});
+      send_callbacks_.push(std::move(deferred_.pop().send));
+      if (ec) return ec;
+    }
+    return {};
+  }
+#endif
+
   void post_send(urma_buffer_t buffer, std::size_t length,
                  callback_t&& callback) {
-    if (has_close_ || !remote_jetty_) {
+    if (has_close_ || !target()) {
       if (buffer)
         buffer_pool_->return_buffer(buffer);
       resume({std::make_error_code(std::errc::not_connected), 0},
@@ -739,6 +843,30 @@ struct urma_socket_shared_state_t
     ylt::rpc_perf::Point wr_prepare(PerfKey::YLT_URMA_S_SEND_WR_PREP,
                                     PerfLevel::MODULE, perf_server_);
 #endif
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+    if (backend_) {
+      auto keep = shared_from_this();
+#ifdef YLT_RPC_PERF_ENABLED
+      wr_prepare.end(true);
+#endif
+      if (length > buffer.length || in_flight_sends() >= deferred_.queue.size()) {
+        if (buffer) buffer_pool_->return_buffer(buffer);
+        auto ec = std::make_error_code(std::errc::no_buffer_space);
+        close(ec);
+        resume({ec, 0}, std::move(callback));
+        return;
+      }
+      deferred_.push({{buffer, length, std::move(callback)
+#ifdef YLT_RPC_PERF_ENABLED
+                       , std::move(completion)
+#endif
+                      }, std::chrono::steady_clock::now() + retry_timeout_});
+      if (deferred_.size() == 1) {
+        if (auto ec = pump_sends()) close(ec);
+      }
+      return;
+    }
+#endif
     urma_sge_t sge{reinterpret_cast<uint64_t>(buffer.addr),
                    static_cast<uint32_t>(length),
                    static_cast<urma_target_seg_t*>(buffer.seg), nullptr};
@@ -750,7 +878,7 @@ struct urma_socket_shared_state_t
     if (order_mode_)
       send_wr.imm_data = wire_send_order_.current();
     wr.flag.bs.complete_enable = 1;
-    wr.tjetty = remote_jetty_.get();
+    wr.tjetty = target();
     uint32_t seq = 0;
     std::optional<pending_send> reserved;
     if (group_) {
@@ -899,6 +1027,16 @@ struct urma_socket_shared_state_t
   }
 
   std::pair<std::error_code, std::size_t> poll_completion() {
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+    // Inline callbacks can reenter before the current CQ batch is delivered.
+    if (polling_backend_) return {{}, 0};
+    auto keep = backend_ ? shared_from_this() : nullptr;
+    struct poll_guard {
+      bool& active;
+      ~poll_guard() { active = false; }
+    } guard{polling_backend_};
+    polling_backend_ = bool(backend_);
+#endif
     // With a shared JFC the group owns polling; a single socket must not drain
     // completions that belong to its peers.
     if (group_)
@@ -912,6 +1050,12 @@ struct urma_socket_shared_state_t
       // the remaining CQEs to a closed socket.
       if (has_close_.load())
         return {{}, polled};
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+      if (backend_) {
+        count = backend_->poll(completions.size(), completions.data());
+      }
+      else
+#endif
       count = urma_poll_jfc(jfc(), static_cast<int>(completions.size()),
                             completions.data());
       if (count < 0)
@@ -933,6 +1077,14 @@ struct urma_socket_shared_state_t
           on_recv_completion(completions[i]);
       }
     } while (count == static_cast<int>(completions.size()));
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+    if (backend_ && !has_close_) {
+      if (!admitted_.empty() &&
+          std::chrono::steady_clock::now() >= admitted_.front().deadline)
+        return {std::make_error_code(std::errc::timed_out), polled};
+      if (auto ec = pump_sends()) return {ec, polled};
+    }
+#endif
     return {{}, polled};
   }
 
@@ -1002,6 +1154,15 @@ struct urma_socket_shared_state_t
     if (ec)
       log_completion_error(cr);
     if (!group_) {
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+      if (backend_) {
+        if (admitted_.empty() || admitted_.front().cookie != cr.user_ctx) {
+          close(std::make_error_code(std::errc::protocol_error));
+          return;
+        }
+        admitted_.pop();
+      }
+#endif
       if (send_callbacks_.empty())
         return;
       auto pending = send_callbacks_.pop();
@@ -1575,6 +1736,16 @@ struct urma_socket_shared_state_t
       quarantine(pending.buffer);
       resume({ec, 0}, std::move(pending.callback));
     }
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+    while (!deferred_.empty()) {
+      auto item = deferred_.pop();
+#ifdef YLT_RPC_PERF_ENABLED
+      item.send.completion.end(false);
+#endif
+      if (item.send.buffer) buffer_pool_->return_buffer(item.send.buffer);
+      resume({ec, 0}, std::move(item.send.callback));
+    }
+#endif
     if (send_slots_) {
       // Shared JFC: drain_each visits every live slot, so sequence holes
       // cannot strand an entry.
@@ -1601,6 +1772,9 @@ struct urma_socket_shared_state_t
   std::size_t in_flight_sends() const noexcept {
     if (group_)
       return send_slots_ ? send_slots_->in_flight() : 0;
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+    if (backend_) return send_callbacks_.size() + deferred_.size();
+#endif
     return send_callbacks_.size();
   }
 
@@ -1637,6 +1811,27 @@ struct urma_socket_shared_state_t
   void begin_drain() {
     if (draining_ || drained_)
       return;
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+    if (backend_) {
+      if (backend_->drain()) {
+        finish_drain(true);
+        return;
+      }
+      if (auto self = weak_from_this().lock()) {
+        // Bound executor work even when the provider never proves quiescence.
+        if (++drain_attempts_ > kDrainTimeout / std::chrono::milliseconds(5)) {
+          backend_->quarantine();
+          quarantined_backend_ = true;
+          return;
+        }
+        drain_timer_.expires_after(std::chrono::milliseconds(5));
+        drain_timer_.async_wait([self](std::error_code ec) {
+          if (!ec) self->begin_drain();
+        });
+      }
+      return;
+    }
+#endif
     // Null when close() runs from the destructor: nothing can wait any more.
     auto self = weak_from_this().lock();
     if (!self || !jetty_ || hw_flushed_) {
@@ -1763,6 +1958,13 @@ struct urma_socket_shared_state_t
   void release_resources() {
     close();
     // close() could not wait here (no owner left): release synchronously.
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+    if (backend_ && !drained_ && (quarantined_backend_ || !backend_->drain())) {
+      // Executor shutdown without DMA proof. Never recycle posted slices.
+      if (!quarantined_backend_) backend_->quarantine();
+      drained_ = true;
+    }
+#endif
     finish_drain(/*confirmed=*/!jetty_);
     if (recv_buffer_)
       buffer_pool_->return_buffer(recv_buffer_);
@@ -1791,6 +1993,24 @@ struct urma_socket_shared_state_t
   std::size_t perf_send_capacity_ = 0;
   ylt::rpc_perf::Point perf_window_wait_;
   bool perf_server_ = false;
+#endif
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+  unsigned drain_attempts_ = 0;
+  bool quarantined_backend_ = false;
+  bool polling_backend_ = false;
+  using deadline_t = std::chrono::steady_clock::time_point;
+  struct waiting_send { pending_send send; deadline_t deadline; };
+  struct admitted_send { uint64_t cookie; deadline_t deadline; };
+  circle_buffer<waiting_send> deferred_;
+  circle_buffer<admitted_send> admitted_;
+  std::unique_ptr<urma_reliable_backend> backend_;
+  std::chrono::milliseconds retry_timeout_{1000};
+
+  void set_send_capacity(uint32_t count) {
+    quarantined_.reserve(count);
+    deferred_ = circle_buffer<waiting_send>(count);
+    admitted_ = circle_buffer<admitted_send>(count);
+  }
 #endif
   // Shared-JFC state (MC_YLT_URMA_SHARED_JFC=1, poll mode only). group_ is
   // reset last in release_resources(), after jetty_/jfr_, so the group's
@@ -1969,6 +2189,22 @@ class urma_socket_t {
     uint32_t order_mode = 0;
     uint32_t order_window = 64;
     uint32_t order_timeout_ms = 1000;
+    bool reliability = false;
+    bool send_pool = false;
+    bool pool_stats = false;
+    uint32_t send_jettys = 4;
+
+    void validate_backend() const {
+      if (send_pool && (!reliability || send_jettys < 2 || send_jettys > 65535))
+        throw std::invalid_argument("URMA pool requires reliability and 2..65535 send Jettys");
+      if (!reliability)
+        return;
+#ifndef YLT_URMA_RELIABILITY_PROVIDER
+      throw std::invalid_argument("URMA reliability provider not built");
+#endif
+      if (event_mode || shared_jfc || order_mode != 2 || order_window < 2)
+        throw std::invalid_argument("Reliable URMA requires polling, private JFC, mode 2 and window >= 2");
+    }
   };
 
   enum io_type { recv = 0, send = 1 };
@@ -2030,7 +2266,7 @@ class urma_socket_t {
   ~urma_socket_t() { close(); }
 
   bool is_open() const noexcept {
-    return state_ && !state_->has_close_ && state_->remote_jetty_;
+    return state_ && !state_->has_close_ && state_->target();
   }
   auto get_executor() const { return executor_->get_asio_executor(); }
   auto get_coro_executor() const { return executor_; }
@@ -2250,6 +2486,7 @@ class urma_socket_t {
       kUrmaHandshakePrefix.size() + kUrmaSocketInfoSize.size();
 
   void init(config_t config) {
+    config.validate_backend();
     if (config.order_mode > 2 || config.order_window == 0 ||
         config.order_window >=
             detail::urma_order_sequence<detail::kUrmaOrderSequenceBits>::half_range ||
@@ -2267,6 +2504,9 @@ class urma_socket_t {
               << ", order_mode=" << config.order_mode
               << ", order_window=" << config.order_window
               << ", order_timeout_ms=" << config.order_timeout_ms
+              << ", reliability=" << config.reliability
+              << ", send_pool=" << config.send_pool
+              << ", send_jettys=" << config.send_jettys
               << ", executor=" << executor_;
     constexpr uint32_t ctp_max_send_size = 4 * 1024;
     if (config.tp_type == URMA_CTP && config.buffer_size > ctp_max_send_size) {
@@ -2324,6 +2564,14 @@ class urma_socket_t {
             ? std::clamp(conf_.poll_rounds, detail::kMinPollRounds,
                          detail::kMaxPollRounds)
             : detail::poll_rounds_from_io_rate(conf_.io_rate);
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+    if (conf_.reliability) {
+      state_->backend_ = std::make_unique<detail::urma_reliable_backend>(
+          conf_.send_pool, conf_.send_jettys, conf_.pool_stats);
+      state_->retry_timeout_ = std::chrono::milliseconds(conf_.order_timeout_ms);
+      state_->set_send_capacity(conf_.send_buffer_cnt + 2);
+    }
+#endif
     state_->shared_jfc_ = conf_.shared_jfc;
     state_->group_cq_size_ = conf_.group_cq_size;
     state_->shared_jfc_idle_wait_ =
@@ -2340,7 +2588,7 @@ class urma_socket_t {
     }
     ELOG_INFO << "URMA socket init succeeded: device="
               << state_->device_->name()
-              << ", jetty_id=" << state_->jetty_->jetty_id.id;
+              << ", jetty_id=" << state_->local_jetty_id_;
   }
 
   urma_socket_info make_local_info() const {
@@ -2370,7 +2618,7 @@ class urma_socket_t {
     std::copy(kUrmaHandshakePrefix.begin(), kUrmaHandshakePrefix.end(),
               bytes.begin());
     if (conf_.order_mode)
-      bytes[1] = 3;
+      bytes[1] = conf_.reliability ? (conf_.send_pool ? 5 : 4) : 3;
     struct_pack::serialize_to(bytes.data() + kUrmaHandshakePrefix.size(),
                               kUrmaSocketInfoSize, info);
     const std::array<uint8_t, 2> capabilities{
@@ -2403,7 +2651,8 @@ class urma_socket_t {
         co_return prefix_ec;
       bytes_read = kUrmaHandshakePrefix.size();
     }
-    const auto expected_version = conf_.order_mode ? 3 : kUrmaHandshakeVersion;
+    const auto expected_version = conf_.reliability ? (conf_.send_pool ? 5 : 4)
+                                 : conf_.order_mode ? 3 : kUrmaHandshakeVersion;
     if (bytes[0] != urma_md5_first_header || bytes[1] != expected_version) {
       ELOG_WARN << "Invalid URMA handshake magic or protocol version";
       co_return std::make_error_code(std::errc::protocol_error);
@@ -2450,7 +2699,7 @@ class urma_socket_t {
                               const std::vector<uint8_t>& seg_ctx) {
     // The handshake may resume after close(), when the local jetty is already
     // draining or deleted (the bonding import below needs it).
-    if (state_->has_close_ || !state_->jetty_)
+    if (state_->has_close_ || !state_->has_endpoint())
       return std::make_error_code(std::errc::not_connected);
     urma_rjetty_t remote{};
     std::memcpy(remote.jetty_id.eid.raw, peer.eid, sizeof(peer.eid));
@@ -2518,11 +2767,19 @@ class urma_socket_t {
     urma_token_t token{};
     token.token = kUrmaTokenValue;
     errno = 0;
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+    if (state_->backend_) {
+      if (remote.tp_type != conf_.tp_type ||
+          !state_->backend_->bind(remote, token))
+        return std::make_error_code(std::errc::connection_refused);
+    }
+    else
+#endif
     state_->remote_jetty_.reset(
         urma_import_jetty(state_->device_->context(), &remote, &token));
     // If plain import fails on a bonding device, retry with the bonding
     // extension (has_drv_ext=1 + local jetty).
-    if (!state_->remote_jetty_ &&
+    if (!state_->target() &&
         state_->device_->name().compare(0, 7, "bonding") == 0 &&
         remote.trans_mode == URMA_TM_RM) {
       ELOG_WARN << "plain urma_import_jetty failed: errno=" << errno
@@ -2535,7 +2792,7 @@ class urma_socket_t {
       state_->remote_jetty_.reset(urma_import_jetty(
           state_->device_->context(), &bondp_rjetty.base, &token));
     }
-    if (!state_->remote_jetty_) {
+    if (!state_->target()) {
       auto error = errno != 0
                        ? std::error_code(errno, std::generic_category())
                        : std::make_error_code(std::errc::connection_refused);
@@ -2556,6 +2813,8 @@ class urma_socket_t {
     send_window_size_ = std::min<std::size_t>(
         conf_.send_buffer_cnt,
         remote_recv_capacity > 1 ? remote_recv_capacity - 1 : 1);
+    if (conf_.send_pool)
+      send_window_size_ = std::min<std::size_t>(send_window_size_, conf_.send_jettys);
     ELOG_INFO << "URMA peer imported: remote_recv_buffer_cnt="
               << peer.recv_buffer_cnt
               << ", local_send_buffer_cnt=" << conf_.send_buffer_cnt
