@@ -1426,6 +1426,20 @@ TEST_CASE("socket mock shared JFC interleaves isolated receive streams") {
   group->stop();
 }
 
+TEST_CASE("socket diagnostics distinguish native posts and cancel on close") {
+  fixture f;
+  CHECK_FALSE(f.state->stats_timer_.has_value());
+  f.state->connected(true, 42);
+  REQUIRE(f.state->stats_timer_.has_value());
+  f.state->post_send(f.pool->get_buffer(), 1, [](auto) {});
+  REQUIRE(f.state->stats_);
+  CHECK(f.state->stats_->native == 1);
+  CHECK(f.state->stats_->reliable == 0);
+  CHECK(f.state->stats_->peak == 1);
+  f.state->close();
+  CHECK_FALSE(f.state->stats_timer_.has_value());
+}
+
 TEST_CASE("socket mock shared send completion ring preserves wire sequence") {
   fixture f;
   urma_context_t context{};

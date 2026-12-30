@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -221,6 +222,65 @@ struct urma_socket_shared_state_t
   }
 
   ~urma_socket_shared_state_t() { release_resources(); }
+
+  // Executor-confined. Start only after peer import and both handshake frames.
+  inline static std::atomic<size_t> next_socket_id_{1};
+  const size_t socket_id_ = next_socket_id_.fetch_add(1, std::memory_order_relaxed);
+  struct socket_stats {
+    size_t native{}, reliable{}, errors{}, peak{};
+    size_t reordered{}, reorder_peak{}, timeouts{};
+  };
+  std::optional<socket_stats> stats_;
+  std::optional<asio::steady_timer> stats_timer_;
+
+  void report_socket_stats(const char* phase) const {
+    if (!stats_) return;
+    const auto& s = *stats_;
+    std::fprintf(stderr,
+                 "UB socket_stats socket=%zu phase=%s jetty=%u native=%zu "
+                 "reliable=%zu pending=%zu pending_peak=%zu submit_errors=%zu "
+                 "reordered=%zu reorder_peak=%zu timeouts=%zu\n",
+                 socket_id_, phase, local_jetty_id_, s.native, s.reliable,
+                 in_flight_sends(), s.peak, s.errors, s.reordered,
+                 s.reorder_peak, s.timeouts);
+  }
+
+  void arm_stats_timer() noexcept try {
+    if (!stats_timer_) stats_timer_.emplace(executor_->get_asio_executor());
+    stats_timer_->expires_after(std::chrono::seconds(1));
+    stats_timer_->async_wait([weak = weak_from_this()](std::error_code ec) {
+      auto self = weak.lock();
+      if (ec || !self || self->has_close_) return;
+      self->report_socket_stats("periodic");
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+      if (self->backend_) self->backend_->sample();
+#endif
+      self->arm_stats_timer();
+    });
+  } catch (const std::exception&) {
+    // Timer allocation failure must not turn a successful handshake into
+    // a failed RPC. The final snapshot remains available.
+    stats_timer_.reset();
+    std::fprintf(stderr, "UB socket=%zu statistics timer unavailable\n",
+                 socket_id_);
+  }
+
+  void connected(bool collect, uint32_t remote) {
+    if (has_close_ || !target()) return;
+    const char* name = "Native URMA";
+    bool sample = collect;
+#ifdef YLT_URMA_RELIABILITY_PROVIDER
+    if (backend_) {
+      name = backend_->connected();
+      sample = backend_->needs_timer();
+    }
+#endif
+    std::fprintf(stderr, "UB connected socket=%zu backend=\"%s\" "
+                         "jetty=%u remote_jetty=%u pool_stats=%d\n",
+                 socket_id_, name, local_jetty_id_, remote, int(collect));
+    if (collect) stats_.emplace();
+    if (sample) arm_stats_timer();
+  }
 
   // The JFC this socket completes on: its own, or the group's shared one.
   urma_jfc_t* jfc() const noexcept {
@@ -598,9 +658,7 @@ struct urma_socket_shared_state_t
               self->armed_order_deadline_ != deadline)
             return;
           if (self->recv_order_->check_timeout(receive_ordering::clock::now())) {
-#ifdef YLT_URMA_RELIABILITY_PROVIDER
-            if (self->backend_) self->backend_->record_timeout();
-#endif
+            if (self->stats_) ++self->stats_->timeouts;
             self->fail_on_error_completion(
                 std::make_error_code(std::errc::timed_out));
           }
@@ -691,14 +749,14 @@ struct urma_socket_shared_state_t
     if (profiling && incoming != recv_order_->expected())
       completed.queued_at_ns = urma_benchmark_profile::now_ns();
     const auto result = recv_order_->accept(incoming, std::move(completed), now);
-#ifdef YLT_URMA_RELIABILITY_PROVIDER
-    if (backend_) {
-      if (result == urma_order_result::buffered)
-        backend_->record_reorder(recv_order_->buffered());
-      if (result == urma_order_result::timed_out)
-        backend_->record_timeout();
+    if (stats_) {
+      if (result == urma_order_result::buffered) {
+        ++stats_->reordered;
+        stats_->reorder_peak = std::max<size_t>(stats_->reorder_peak,
+                                               recv_order_->buffered());
+      }
+      if (result == urma_order_result::timed_out) ++stats_->timeouts;
     }
-#endif
     if (result != urma_order_result::buffered)
       completed.queued_at_ns = 0;
     if (profiling && (result == urma_order_result::buffered ||
@@ -802,6 +860,11 @@ struct urma_socket_shared_state_t
 #ifdef YLT_RPC_PERF_ENABLED
       post.end(!ec);
 #endif
+      if (stats_) {
+        if (ec) ++stats_->errors;
+        else ++stats_->reliable;
+        stats_->peak = std::max(stats_->peak, in_flight_sends());
+      }
       if (ec && bad == &wr) {
         if (ec.value() == EAGAIN)
           return {};
@@ -946,6 +1009,14 @@ struct urma_socket_shared_state_t
                       PerfLevel::DEBUG, true);
     }
 #endif
+    if (stats_) {
+      if (ec) ++stats_->errors;
+      else {
+        ++stats_->native;
+        // Shared JFC already reserved its callback slot before posting.
+        stats_->peak = std::max(stats_->peak, in_flight_sends() + !group_);
+      }
+    }
     if (order_mode_) {
       const auto outcome = !ec ? urma_post_outcome::accepted
                                : bad_wr == &wr ? urma_post_outcome::rejected
@@ -1789,6 +1860,8 @@ struct urma_socket_shared_state_t
     // Error callbacks may release the caller's last owning reference.
     auto self = weak_from_this().lock();
     std::error_code ignored;
+    stats_timer_.reset();
+    report_socket_stats("final");
     poll_timer_.cancel();
     order_timer_.cancel();
     if (recv_order_)
@@ -2567,7 +2640,8 @@ class urma_socket_t {
 #ifdef YLT_URMA_RELIABILITY_PROVIDER
     if (conf_.reliability) {
       state_->backend_ = std::make_unique<detail::urma_reliable_backend>(
-          conf_.send_pool, conf_.send_jettys, conf_.pool_stats);
+          conf_.send_pool, conf_.send_jettys, conf_.pool_stats,
+          state_->socket_id_);
       state_->retry_timeout_ = std::chrono::milliseconds(conf_.order_timeout_ms);
       state_->set_send_capacity(conf_.send_buffer_cnt + 2);
     }
@@ -2882,6 +2956,7 @@ class urma_socket_t {
   }
 
   void finish_handshake_socket() {
+    state_->connected(conf_.pool_stats, remote_jetty_id_);
     if (conf_.tcp_liveness)
       state_->start_tcp_liveness();
     else
